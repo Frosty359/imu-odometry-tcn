@@ -1,0 +1,21 @@
+{
+  "gt_path": "Data/GT_Data/GT_Drop 12.csv",
+  "imu_path": "Data/IMU_Data/IMU_Drop 12.csv",
+  "fps": 100.0,
+  "offset_seconds": 5.710516534462355,
+  "offset_convention": "gt_time = imu_time + offset",
+  "correlation_quality": 0.8417291056015871,
+  "drift_check": {
+    "first_half_offset_s": -3.930103184310063,
+    "second_half_offset_s": 2.5348375590262795,
+    "first_half_quality": 0.3393973591409603,
+    "second_half_quality": 0.4153191339777067,
+    "difference_ms": 6464.940743336342,
+    "flagged_as_real_drift": false
+  },
+  "n_rows_merged": 936,
+  "time_range_s": [
+    0.0,
+    9.350000000000001
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "gt_path": "/Users/frosty/Documents/PlatformIO/Projects/ESP32andIMU V2/Data/GT_Data/GT_Drop 1.csv",
+  "imu_path": "/Users/frosty/Documents/PlatformIO/Projects/ESP32andIMU V2/Data/IMU_Data/IMU_Drop 1.csv",
+  "fps": 100.0,
+  "offset_seconds": 8.68,
+  "offset_convention": "gt_time = imu_time + offset",
+  "offset_source": "manual",
+  "search_region_s": null,
+  "correlation_quality": 0.9790297794338669,
+  "drift_check": {
+    "first_half_offset_s": 0.793118495454075,
+    "second_half_offset_s": 0.05697667846009919,
+    "first_half_quality": 0.6291349133493918,
+    "second_half_quality": 0.7131568195303462,
+    "difference_ms": 736.1418169939758,
+    "flagged_as_real_drift": true
+  },
+  "n_rows_merged": 623,
+  "time_range_s": [
+    0.0,
+    6.220000000000001
+  ]
+}

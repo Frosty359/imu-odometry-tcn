@@ -1,0 +1,21 @@
+{
+  "gt_path": "Data/GT_Data/GT_Walk 1.csv",
+  "imu_path": "Data/IMU_Data/IMU_Walk 1.csv",
+  "fps": 100.0,
+  "offset_seconds": -0.3492528612106507,
+  "offset_convention": "gt_time = imu_time + offset",
+  "correlation_quality": 0.9168858060389217,
+  "drift_check": {
+    "first_half_offset_s": -0.33808568594475014,
+    "second_half_offset_s": -0.3310225778864292,
+    "first_half_quality": 0.9163198173006513,
+    "second_half_quality": 0.9286327277304189,
+    "difference_ms": 7.063108058320944,
+    "flagged_as_real_drift": false
+  },
+  "n_rows_merged": 7826,
+  "time_range_s": [
+    0.0,
+    78.25
+  ]
+}

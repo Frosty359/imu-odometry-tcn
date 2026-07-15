@@ -1,0 +1,21 @@
+{
+  "gt_path": "Data/GT_Data/GT_Cart 1.csv",
+  "imu_path": "Data/IMU_Data/IMU_Cart 1.csv",
+  "fps": 100.0,
+  "offset_seconds": 3.551768912311898,
+  "offset_convention": "gt_time = imu_time + offset",
+  "correlation_quality": 0.7749887709809802,
+  "drift_check": {
+    "first_half_offset_s": 3.563316935171729,
+    "second_half_offset_s": 3.5496554734912915,
+    "first_half_quality": 0.9414359238010211,
+    "second_half_quality": 0.6726128436745208,
+    "difference_ms": 13.661461680437359,
+    "flagged_as_real_drift": true
+  },
+  "n_rows_merged": 5876,
+  "time_range_s": [
+    0.0,
+    58.75
+  ]
+}
