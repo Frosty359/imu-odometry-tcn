@@ -20,7 +20,7 @@ quietly losing a session.
 
 USAGE
 -----
-    python3 Data/batch_sync.py --imu-dir ./Data/IMU_Data --gt-dir ./Data/GT_Data -o ./Data/Synced_Data
+    python3 Data/batch_sync.py --imu-dir ./Data/IMU_Data2 --gt-dir ./Data/GT_Data2 -o ./Data/Synced_Data2
 Requires sync_core.py in the same folder (or on PYTHONPATH).
 """
 
@@ -30,7 +30,7 @@ import json
 import os
 from pathlib import Path
 
-from Data_Syncer.sync_core import run_sync
+from sync_core import run_sync
 
 
 def scan_prefixed(folder, prefix):

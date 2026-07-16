@@ -35,7 +35,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
-from sync_core import run_sync
+from Data_Syncer.sync_core import run_sync
 
 # --------------------------------------------------------------------------
 # GLOBAL CONSTANT -- change this to wherever you want synced files saved.
