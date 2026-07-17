@@ -30,7 +30,7 @@ import json
 import os
 from pathlib import Path
 
-from sync_core import run_sync
+from Data_Syncer.sync_core import run_sync
 
 
 def scan_prefixed(folder, prefix):
