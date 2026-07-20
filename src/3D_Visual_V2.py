@@ -72,6 +72,7 @@ ANIMATION_SPEED = 3.4  # Increased from 3.0 for faster playback
 # the checkpoint produced by train_tcn.py. Adjust these if your layout differs.
 MODEL_DIR = "/src/Models"
 TCN_CHECKPOINT_PATH = "tcn_output/best_model.pt"
+HYBRID_TCN_CHECKPOINT_PATH = "hybrid_tcn_output/best_model.pt"
 
 # ==========================================
 # GLOBAL STATE
@@ -102,7 +103,13 @@ status_text = None
 # COMPARISON MODE STATE
 is_comparison_mode = False
 view_mode = 0  # 0: 3D, 1: 2D XY, 2: Z vs Time, 3: Error vs Time, 4: Metric Table
-view_modes_names = ["3D Trajectory", "2D Top-Down (XY)", "Z Height vs Time", "Euclidean Positional Drift vs Time", "Metric Table"]
+view_modes_names = ["3D Trajectory", 
+                    "Combined 3D Trajectory",
+                    "2D Top-Down (XY)", 
+                    "Combined 2D Top-Down (XY)",
+                    "Z Height vs Time", 
+                    "Euclidean Positional Drift vs Time", 
+                    "Metric Table"]
 comparison_results = {}
 comparison_axes = {}
 comparison_lines = {}
@@ -244,7 +251,7 @@ class TCNEstimator(PositionEstimator):
             if MODEL_DIR not in sys.path:
                 sys.path.insert(0, MODEL_DIR)
             import torch
-            from Models.model import PoseTCN
+            from Models.TCN.model import PoseTCN
         except Exception as e:
             print(f"❌ TCN unavailable -- couldn't import torch/model.py from {MODEL_DIR}: {e}")
             return False
@@ -357,9 +364,159 @@ class TCNEstimator(PositionEstimator):
               f"({N - 1 - starts[-1] - (window - 1)} trailing sample(s) held at the last pose)")
         return traj, quats
 
+class HybridTCNEstimator(PositionEstimator):
+    """Position-only TCN (see Models/train_hybrid_tcn.py) + ZUPT. Rotation is
+    NOT predicted here -- it's read directly from the onboard IMU quaternion
+    for every sample, which is simpler AND was found to outperform a learned
+    rotation head. ZUPT thresholds are read from the checkpoint (saved at
+    training time) so live behavior matches whatever was actually evaluated
+    offline, rather than a second hardcoded copy that could drift out of sync.
+    """
+ 
+    def __init__(self, checkpoint_path=HYBRID_TCN_CHECKPOINT_PATH):
+        self.checkpoint_path = checkpoint_path
+        self.model = None
+        self.config = None
+        self.mean = None
+        self.std = None
+        self.device = None
+        self._torch = None
+ 
+    def _ensure_loaded(self):
+        if self.model is not None:
+            return True
+ 
+        model_dir_abs = os.path.abspath(MODEL_DIR)
+        print(f"Looking for model.py in: {model_dir_abs}  (exists: {os.path.isdir(model_dir_abs)})")
+        if os.path.isdir(model_dir_abs):
+            has_model = os.path.isfile(os.path.join(model_dir_abs, "model.py"))
+            print(f"  model.py present: {has_model}")
+            if not has_model:
+                present = sorted(os.listdir(model_dir_abs))[:15]
+                print(f"  files actually in that folder: {present}")
+        else:
+            print(f"  MODEL_DIR doesn't exist -- update MODEL_DIR near the top of this file.")
+ 
+        try:
+            if model_dir_abs not in sys.path:
+                sys.path.insert(0, model_dir_abs)
+            import torch
+            from Models.Hybrid_TCN.model import PositionTCN
+        except Exception as e:
+            print(f"❌ Hybrid TCN unavailable -- couldn't import torch/model.py: {e}")
+            return False
+ 
+        if not os.path.exists(self.checkpoint_path):
+            print(f"❌ Hybrid TCN checkpoint not found: {self.checkpoint_path}")
+            print("   Train one with train_hybrid_tcn.py first, or update HYBRID_TCN_CHECKPOINT_PATH.")
+            return False
+ 
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        ckpt = torch.load(self.checkpoint_path, map_location=device, weights_only=False)
+        cfg = ckpt["config"]
+        if cfg.get("model_type") != "position_only":
+            print(f"⚠ {self.checkpoint_path} doesn't look like a position-only checkpoint "
+                  f"(model_type={cfg.get('model_type')!r}) -- did HYBRID_TCN_CHECKPOINT_PATH "
+                  f"get pointed at the original TCN's checkpoint by mistake?")
+        model = PositionTCN(num_inputs=cfg["num_inputs"], num_channels=cfg["channels"],
+                             kernel_size=cfg["kernel_size"], dropout=cfg["dropout"]).to(device)
+        model.load_state_dict(ckpt["model_state"])
+        model.eval()
+ 
+        self.model = model
+        self.config = cfg
+        self.mean = ckpt["norm_mean"]
+        self.std = ckpt["norm_std"]
+        self.device = device
+        self._torch = torch
+        print(f"✓ Hybrid TCN loaded from {self.checkpoint_path}")
+        print(f"  window={cfg['window']}, features={cfg['feature_names']}, zupt={cfg.get('zupt')}")
+        return True
+ 
+    def _build_features(self, data):
+        accel = np.array([s[0] for s in data]) - accel_bias
+        gyro  = np.array([s[1] for s in data]) - gyro_bias
+        mag   = np.array([s[2] for s in data]) - mag_bias
+        quat  = np.array([s[3] for s in data])
+ 
+        channel_map = {
+            "accel_x": accel[:, 0], "accel_y": accel[:, 1], "accel_z": accel[:, 2],
+            "gyro_x":  gyro[:, 0],  "gyro_y":  gyro[:, 1],  "gyro_z":  gyro[:, 2],
+            "mag_x":   mag[:, 0],   "mag_y":   mag[:, 1],   "mag_z":   mag[:, 2],
+            "quat_w":  quat[:, 0],  "quat_x":  quat[:, 1],  "quat_y":  quat[:, 2],  "quat_z": quat[:, 3],
+        }
+        missing = [n for n in self.config["feature_names"] if n not in channel_map]
+        if missing:
+            raise ValueError(f"Model expects features not available live: {missing}")
+        cols = [channel_map[name] for name in self.config["feature_names"]]
+        return np.stack(cols, axis=1).astype(np.float32), accel, gyro
+ 
+    def estimate(self, recording_buffer):
+        if not self._ensure_loaded():
+            return None, None
+ 
+        window = self.config["window"]
+        with data_lock:
+            if len(recording_buffer) < window + 1:
+                print(f"⚠ Not enough data for the hybrid TCN (need > {window} samples, "
+                      f"have {len(recording_buffer)}).")
+                return None, None
+            data = recording_buffer.copy()
+ 
+        from Models.Hybrid_TCN.model import compute_receptive_field  # noqa: F401 (import kept local, mirrors TCNEstimator style)
+        from Models.Hybrid_TCN.zupt import apply_zupt, is_stationary_window
+        torch = self._torch
+ 
+        t = np.array([s[4] for s in data])
+        t = t - t[0]
+        feat, accel_bc, gyro_bc = self._build_features(data)
+        quat_all = np.array([s[3] for s in data])  # onboard quaternion, every sample -- used directly, no chaining
+ 
+        N = len(feat)
+        starts = np.arange(0, N - window, window)  # non-overlapping, matches train_hybrid_tcn.py's evaluation
+ 
+        X = np.stack([feat[s:s + window] for s in starts])
+        Xn = (X - self.mean) / self.std
+        xb = torch.from_numpy(Xn.astype(np.float32)).transpose(1, 2).to(self.device)  # (M, C, window)
+ 
+        with torch.no_grad():
+            dpos_pred = self.model(xb)
+        dpos_pred = dpos_pred.cpu().numpy().astype(np.float64)
+ 
+        zupt_kwargs = self.config.get("zupt", {}) or {}
+        n_clamped = 0
+        for k, s in enumerate(starts):
+            still = is_stationary_window(accel_bc[s:s + window], gyro_bc[s:s + window], **zupt_kwargs)
+            n_clamped += int(still)
+            dpos_pred[k] = apply_zupt(dpos_pred[k], still)
+ 
+        from scipy.spatial.transform import Rotation as Rot
+        p = np.zeros(3)
+        checkpoint_t = [t[starts[0]]]
+        checkpoint_pos = [p.copy()]
+        for k in range(len(starts)):
+            q_frame = Rot.from_quat(quat_all[starts[k]][[1, 2, 3, 0]])  # onboard quat at THIS window's start
+            p = p + q_frame.apply(dpos_pred[k])
+            checkpoint_t.append(t[starts[k] + window - 1])
+            checkpoint_pos.append(p.copy())
+        checkpoint_t = np.array(checkpoint_t)
+        checkpoint_pos = np.array(checkpoint_pos)
+ 
+        # position: interpolate the sparse per-window chain back onto every sample timestamp
+        traj = np.column_stack([np.interp(t, checkpoint_t, checkpoint_pos[:, i]) for i in range(3)])
+        # rotation: no chaining needed at all -- just the onboard quaternion, per sample, directly
+        quats = quat_all
+ 
+        print(f"✓ Hybrid TCN estimate: {len(starts)} window(s), ZUPT clamped "
+              f"{n_clamped}/{len(starts)} ({100 * n_clamped / len(starts):.0f}%), "
+              f"rotation from onboard quaternion directly")
+        return traj, quats
+ 
+
 estimators = {
     "ximu": XIMUEstimator(),
     "tcn": TCNEstimator(),
+    "hybrid_tcn": HybridTCNEstimator(),
 }
 
 current = "ximu"
@@ -368,6 +525,7 @@ comparison_models = {
     "Ground Truth": None,
     "Double Integration (XIMU)": estimators["ximu"],
     "TCN Estimator": estimators["tcn"],
+    "Hybrid TCN Estimator": estimators["hybrid_tcn"],
 }
 
 def get_model_color(name):
@@ -375,6 +533,7 @@ def get_model_color(name):
         "Ground Truth": "black",
         "Double Integration (XIMU)": "#e74c3c",
         "TCN Estimator": "#3498db",
+        "Hybrid TCN Estimator": "#2ecc71",
     }
     return colors.get(name, "#9b59b6")
 
@@ -1080,119 +1239,136 @@ def rebuild_comparison_layout():
     mode_text = view_modes_names[view_mode]
     fig.suptitle(f"Multi-Model Benchmarking ({mode_text})", fontsize=14, fontweight='bold', color='purple')
     
-
-    if view_mode == 4:
-        # Create a single full-window plot area instead of grid quadrants
+    # ---------------------------------------------------------
+    # Mode 6: Metric Table View
+    # ---------------------------------------------------------
+    if view_mode == 6:
         ax = fig.add_subplot(111)
-        ax.axis('off') # Hide standard x/y plot borders and numbers
+        ax.axis('off') 
         
-        # Pull performance vectors straight out of the metrics tracking container
         gt_data = comparison_results.get("Ground Truth")
         ximu_data = comparison_results.get("Double Integration (XIMU)")
         tcn_data = comparison_results.get("TCN Estimator")
+        hybrid_tcn_data = comparison_results.get("Hybrid TCN Estimator")
         
         if gt_data is not None and ximu_data is not None and tcn_data is not None:
             ximu_errors = ximu_data["error"]
             tcn_errors = tcn_data["error"]
+            hybrid_tcn_errors = hybrid_tcn_data["error"]
             
             table_data = [
-                ["Root Mean Square Error (RMSE)", f"{np.sqrt(np.mean(ximu_errors**2)):.4f} m", f"{np.sqrt(np.mean(tcn_errors**2)):.4f} m"],
-                ["Mean Absolute Error (MAE)", f"{np.mean(ximu_errors):.4f} m", f"{np.mean(tcn_errors):.4f} m"],
-                ["Maximum Error (Worst Case)", f"{np.max(ximu_errors):.4f} m", f"{np.max(tcn_errors):.4f} m"],
-                ["Final Drift (Terminal Error)", f"{ximu_errors[-1]:.4f} m", f"{tcn_errors[-1]:.4f} m"],
-                ["Total Samples Evaluated", f"{len(ximu_errors)}", f"{len(tcn_errors)}"]
+                ["Root Mean Square Error (RMSE)", f"{np.sqrt(np.mean(ximu_errors**2)):.4f} m", f"{np.sqrt(np.mean(tcn_errors**2)):.4f} m", f"{np.sqrt(np.mean(hybrid_tcn_errors**2)):.4f} m"],
+                ["Mean Absolute Error (MAE)", f"{np.mean(ximu_errors):.4f} m", f"{np.mean(tcn_errors):.4f} m", f"{np.mean(hybrid_tcn_errors):.4f} m"],
+                ["Maximum Error (Worst Case)", f"{np.max(ximu_errors):.4f} m", f"{np.max(tcn_errors):.4f} m", f"{np.max(hybrid_tcn_errors):.4f} m"],
+                ["Final Drift (Terminal Error)", f"{ximu_errors[-1]:.4f} m", f"{tcn_errors[-1]:.4f} m", f"{hybrid_tcn_errors[-1]:.4f} m"],
+                ["Total Samples Evaluated", f"{len(ximu_errors)}", f"{len(tcn_errors)}", f"{len(hybrid_tcn_errors)}"]
             ]
         else:
-            table_data = [["No Comparison Data Loaded", "-", "-"]] * 5
+            table_data = [["No Comparison Data Loaded", "-", "-", "-"]] * 5
             
-        col_labels = ["Evaluation Metric", "Double Integration (XIMU)", "TCN Estimator"]
+        col_labels = ["Evaluation Metric", "Double Integration (XIMU)", "TCN Estimator", "Hybrid TCN Estimator"]
         
         metric_table = ax.table(
             cellText=table_data,
             colLabels=col_labels,
             loc='center',
             cellLoc='center',
-            colWidths=[0.45, 0.25, 0.25]
+            colWidths=[0.4, 0.30, 0.25, 0.25]
         )
         
-        # Apply standard table formatting styles
         metric_table.auto_set_font_size(False)
         metric_table.set_fontsize(11)
         metric_table.scale(1.15, 2.6)
 
-        # Model colors
         ximu_color = get_model_color("Double Integration (XIMU)")
         tcn_color = get_model_color("TCN Estimator")
+        hybrid_tcn_color = get_model_color("Hybrid TCN Estimator")
 
         for (row, col), cell in metric_table.get_celld().items():
-
-            # Light gray borders
             cell.set_edgecolor("#BFC9CA")
             cell.set_linewidth(0.8)
-
-            # ------------------------
-            # Header Row
-            # ------------------------
             if row == 0:
-
                 cell.set_facecolor("#2C3E50")
                 cell.set_text_props(weight='bold', fontsize=12)
-
-                if col == 0:
-                    cell.get_text().set_color("white")
-                elif col == 1:
-                    cell.get_text().set_color(ximu_color)
-                elif col == 2:
-                    cell.get_text().set_color(tcn_color)
-
-            # ------------------------
-            # Metric Names
-            # ------------------------
+                if col == 0: cell.get_text().set_color("white")
+                elif col == 1: cell.get_text().set_color(ximu_color)
+                elif col == 2: cell.get_text().set_color(tcn_color)
+                elif col == 3: cell.get_text().set_color(hybrid_tcn_color)
             elif col == 0:
-
                 cell.set_facecolor("#F4F6F6")
                 cell.set_text_props(weight='bold', ha='left')
-
-            # ------------------------
-            # Data Cells
-            # ------------------------
             else:
-
-                # Alternate row shading
-                if row % 2 == 0:
-                    cell.set_facecolor("#FBFCFC")
-                else:
-                    cell.set_facecolor("white")
+                if row % 2 == 0: cell.set_facecolor("#FBFCFC")
+                else: cell.set_facecolor("white")
                 
-        ax.set_title(
-            "Trajectory Estimation Performance Comparison",
-            fontsize=16,
-            weight='bold',
-            pad=20
-        )
+        ax.set_title("Trajectory Estimation Performance Comparison", fontsize=16, weight='bold', pad=20)
         plt.tight_layout(rect=[0, 0.03, 1, 0.94])
         fig.canvas.draw_idle()
-        return  # Exit early since the table view is a special case
+        return
     
-    # Loop for standard spatial layouts (Modes 0, 1, 2, 3) remains completely unmodified
+    # ---------------------------------------------------------
+    # Mode 1: Combined 3D View (Single Full Window Axis)
+    # ---------------------------------------------------------
+    if view_mode == 1:
+        ax = fig.add_subplot(111, projection='3d')
+        ax.set_xlabel('X (m)', fontsize=10)
+        ax.set_ylabel('Y (m)', fontsize=10)
+        ax.set_zlabel('Z (m)', fontsize=10)
+        ax.grid(True, alpha=0.3)
+        ax.scatter([0], [0], [0], c='green', s=150, marker='*', label='Origin', zorder=10)
+        
+        for name in comparison_models:
+            comparison_axes[name] = ax
+            line, = ax.plot([], [], [], color=get_model_color(name), linewidth=2, label=name)
+            comparison_lines[name] = line
+            
+        ax.legend(loc='upper right', fontsize=10)
+        plt.tight_layout(rect=[0, 0.03, 1, 0.94])
+        fig.canvas.draw_idle()
+        return
+    
+    # ---------------------------------------------------------
+    # Mode 3: Combined 2D Top-Down View (Single Full Window Axis)
+    # ---------------------------------------------------------
+    if view_mode == 3:
+        ax = fig.add_subplot(111)
+        ax.set_xlabel('X (m)', fontsize=10)
+        ax.set_ylabel('Y (m)', fontsize=10)
+        ax.grid(True, alpha=0.3)
+        ax.set_aspect('equal')
+        ax.scatter([0], [0], c='green', s=150, marker='*', label='Origin', zorder=10)
+        
+        for name in comparison_models:
+            comparison_axes[name] = ax
+            line, = ax.plot([], [], color=get_model_color(name), linewidth=2, label=name)
+            comparison_lines[name] = line
+            
+        ax.legend(loc='upper right', fontsize=10)
+        plt.tight_layout(rect=[0, 0.03, 1, 0.94])
+        fig.canvas.draw_idle()
+        return
+    
+    # ---------------------------------------------------------
+    # Grid Layout Panel Loop: Modes 0 (3D), 2 (2D XY), 4 (Z vs T), 5 (Err vs T)
+    # ---------------------------------------------------------
     for idx, (name, estimator) in enumerate(comparison_models.items()):
         loc = grid_locs[idx]
         
-        if view_mode == 0:  # 3D
+        if view_mode == 0:  # Individual 3D Layout Panel Grid
             ax = fig.add_subplot(loc, projection='3d')
             ax.set_xlabel('X (m)', fontsize=8)
             ax.set_ylabel('Y (m)', fontsize=8)
             ax.set_zlabel('Z (m)', fontsize=8)
-        else:  # 2D Views
+        else:               # Individual 2D Panel Grid Options
             ax = fig.add_subplot(loc)
-            if view_mode == 1:  # XY
+            if view_mode == 2:    # 2D Top-Down Grid Layout (XY)
                 ax.set_xlabel('X (m)', fontsize=8)
                 ax.set_ylabel('Y (m)', fontsize=8)
                 ax.set_aspect('equal')
-            elif view_mode == 2:  # Z vs Time
+            elif view_mode == 4:  # Height Profile over Runtime Axis (Z vs Time)
                 ax.set_xlabel('Time (s)', fontsize=8)
                 ax.set_ylabel('Z Position (m)', fontsize=8)
-            elif view_mode == 3:  # Error vs Time
+            elif view_mode == 5:  # Drift Metrics over Runtime Axis (Error vs Time)
                 ax.set_xlabel('Time (s)', fontsize=8)
                 ax.set_ylabel('Error (m)', fontsize=8)
                 
@@ -1200,7 +1376,6 @@ def rebuild_comparison_layout():
         ax.grid(True, alpha=0.3)
         comparison_axes[name] = ax
         
-        # Initialize line graphics
         if view_mode == 0:
             line, = ax.plot([], [], [], color=get_model_color(name), linewidth=2)
         else:
@@ -1321,13 +1496,9 @@ def update_plot(frame):
     global quiver_x, quiver_y, quiver_z
 
     if is_comparison_mode:
-        if len(comparison_results) == 0:
+        if len(comparison_results) == 0 or view_mode == 6:
             return []
         
-        if view_mode == 4:
-            return []
-        
-        # Pull length of Ground Truth
         total_samples = len(comparison_results["Ground Truth"]["pos"])
         
         if is_animating:
@@ -1342,7 +1513,7 @@ def update_plot(frame):
         t_arr = t_arr - t_arr[0]
         t_slice = t_arr[:animation_frame+1]
             
-        # Redraw all comparison subplots in synchrony
+        # Redraw operational pipelines inside subplots synchronously
         for name, data in comparison_results.items():
             pos = data["pos"]
             quat = data["quat"]
@@ -1354,11 +1525,10 @@ def update_plot(frame):
             line = comparison_lines[name]
             ax = comparison_axes[name]
             
-            if view_mode == 0:  # 3D Path with localized reference quivers
+            if view_mode in [0, 1]:  # Spatial 3D Calculations
                 line.set_data(slice_pos[:, 0], slice_pos[:, 1])
                 line.set_3d_properties(slice_pos[:, 2])
                 
-                # Dynamic quiver axes representing localized IMU orientation
                 for q_obj in comparison_quivers[name]:
                     try: q_obj.remove()
                     except: pass
@@ -1374,53 +1544,62 @@ def update_plot(frame):
                     qz = ax.quiver(cur_pos[0], cur_pos[1], cur_pos[2], R[0,2]*axis_length, R[1,2]*axis_length, R[2,2]*axis_length, color='blue', linewidth=1.2)
                     comparison_quivers[name].extend([qx, qy, qz])
                     
-            elif view_mode == 1:  # 2D XY View
+            elif view_mode in [2, 3]:  # Top-Down 2D Paths
                 line.set_data(slice_pos[:, 0], slice_pos[:, 1])
-            elif view_mode == 2:  # Z Height over Time
+            elif view_mode == 4:     # Altitude Tracking View
                 line.set_data(t_slice, slice_pos[:, 2])
-            elif view_mode == 3:  # Error drift over Time
+            elif view_mode == 5:     # Drift Tracking Metrics
                 line.set_data(t_slice, slice_err)
                 
-            # Autoscale Limits
+            # Autoscale Window Limits for non-combined grid modes (0, 2, 4, 5)
             if len(slice_pos) > 0:
                 if view_mode == 0:
                     margin = 0.25
-
-                    xmin = min(slice_pos[:,0].min()-margin, -0.1)
-                    xmax = max(slice_pos[:,0].max()+margin,  0.1)
-
-                    ymin = min(slice_pos[:,1].min()-margin, -0.1)
-                    ymax = max(slice_pos[:,1].max()+margin,  0.1)
-
-                    zmin = min(slice_pos[:,2].min()-margin, -0.1)
-                    zmax = max(slice_pos[:,2].max()+margin,  0.1)
-
+                    xmin, xmax = min(slice_pos[:,0].min()-margin, -0.1), max(slice_pos[:,0].max()+margin, 0.1)
+                    ymin, ymax = min(slice_pos[:,1].min()-margin, -0.1), max(slice_pos[:,1].max()+margin, 0.1)
+                    zmin, zmax = min(slice_pos[:,2].min()-margin, -0.1), max(slice_pos[:,2].max()+margin, 0.1)
                     ax.set_xlim(xmin, xmax)
                     ax.set_ylim(ymin, ymax)
                     ax.set_zlim(zmin, zmax)
-                        
-                elif view_mode == 1:
+                elif view_mode == 2:
                     margin = 0.25
-
-                    xmin = min(slice_pos[:,0].min()-margin, -0.1)
-                    xmax = max(slice_pos[:,0].max()+margin,  0.1)
-
-                    ymin = min(slice_pos[:,1].min()-margin, -0.1)
-                    ymax = max(slice_pos[:,1].max()+margin,  0.1)
-
+                    xmin, xmax = min(slice_pos[:,0].min()-margin, -0.1), max(slice_pos[:,0].max()+margin, 0.1)
+                    ymin, ymax = min(slice_pos[:,1].min()-margin, -0.1), max(slice_pos[:,1].max()+margin, 0.1)
                     ax.set_xlim(xmin, xmax)
                     ax.set_ylim(ymin, ymax)
-                        
-                elif view_mode == 2:
-                    ax.set_xlim(0, t_arr[-1])
+                elif view_mode == 4:
+                    ax.set_xlim(0, max(t_arr[-1], 0.1))
                     ax.set_ylim(pos[:, 2].min() - 0.1, pos[:, 2].max() + 0.1)
-                elif view_mode == 3:
-                    ax.set_xlim(0, t_arr[-1])
+                elif view_mode == 5:
+                    ax.set_xlim(0, max(t_arr[-1], 0.1))
                     all_max_err = max([np.max(d["error"]) for d in comparison_results.values()])
                     ax.set_ylim(-0.02, all_max_err + 0.1)
+        
+        # Autoscale Window Limits for Combined views (1 & 3)
+        if view_mode in [1, 3]:
+            all_xs, all_ys, all_zs = [], [], []
+            for name, data in comparison_results.items():
+                slice_pos = data["pos"][:animation_frame+1]
+                if len(slice_pos) > 0:
+                    all_xs.extend(slice_pos[:, 0])
+                    all_ys.extend(slice_pos[:, 1])
+                    all_zs.extend(slice_pos[:, 2])
+            if all_xs:
+                all_xs, all_ys, all_zs = np.array(all_xs), np.array(all_ys), np.array(all_zs)
+                margin = 0.25
+                xmin, xmax = min(all_xs.min() - margin, -0.1), max(all_xs.max() + margin, 0.1)
+                ymin, ymax = min(all_ys.min() - margin, -0.1), max(all_ys.max() + margin, 0.1)
+                zmin, zmax = min(all_zs.min() - margin, -0.1), max(all_zs.max() + margin, 0.1)
+                
+                shared_ax = list(comparison_axes.values())[0]
+                shared_ax.set_xlim(xmin, xmax)
+                shared_ax.set_ylim(ymin, ymax)
+                if view_mode == 1:  # Protect against calling set_zlim on flat 2D Axes
+                    shared_ax.set_zlim(zmin, zmax)
                     
         return list(comparison_lines.values())
 
+    # --- Standalone Live Telemetry / Recording Plot Rendering ---
     if is_calibrating:
         status = f"CALIBRATING... ({len(calibration_buffer_accel)}/{CALIBRATION_SAMPLES})"
         fig.suptitle(status, fontsize=14, fontweight='bold', color='orange')
@@ -1435,11 +1614,10 @@ def update_plot(frame):
         fig.suptitle(status, fontsize=14, fontweight='bold', color='blue')
     elif processed_trajectory is not None:
         final_pos = processed_trajectory[-1]
-        quat = processed_quaternions[-1]
         status = f"✓ Complete | Pos: [{final_pos[0]:.3f}, {final_pos[1]:.3f}, {final_pos[2]:.3f}] m"
         fig.suptitle(status, fontsize=14, fontweight='bold', color='green')
     else:
-        fig.suptitle("Ready - Press 'R' to record or 'L' to load flight data", fontsize=14, fontweight='bold', color='blue')
+        fig.suptitle("Ready - Press 'R' to record or 'N' to load flight data", fontsize=14, fontweight='bold', color='blue')
     
     current_quat = None
     if is_animating and processed_trajectory is not None:
@@ -1472,7 +1650,6 @@ def update_plot(frame):
 
             R = quaternion_to_rotation_matrix(current_quat)
             axis_length = 0.3
-            global quiver_x, quiver_y, quiver_z
             quiver_x.remove()
             quiver_y.remove()
             quiver_z.remove()
@@ -1503,7 +1680,6 @@ def update_plot(frame):
         ax_front.set_ylim(z_min, z_max)
     
     return [line_3d_proc, imu_box_3d, line_top_proc, imu_patch_top, line_side_proc, imu_patch_side, line_front_proc, imu_patch_front]
-
 
 def on_key(event):
     global is_recording, recording_buffer, processed_trajectory, processed_quaternions, is_animating, animation_frame
@@ -1605,7 +1781,7 @@ def on_key(event):
             return
         
         # Cycle through modes: 3D -> 2D XY -> Z vs T -> Error vs T
-        view_mode = (view_mode + 1) % 5
+        view_mode = (view_mode + 1) % 7
         print(f"🔄 Cycling comparison view to: {view_modes_names[view_mode]}")
         update_fig_status(f"View: {view_modes_names[view_mode]}", success=True)
         

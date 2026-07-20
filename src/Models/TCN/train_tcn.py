@@ -36,7 +36,7 @@ predict local motion, integrate to get global position.
 
 USAGE
 -----
-    python3 src/Models/train_tcn.py --data-dir Data/Synced_Data --epochs 50
+    python3 src/Models/TCN/train_tcn.py --data-dir Data/Synced_Data --epochs 50
 
 Expects one or more synced_*.csv files in --data-dir (as produced by
 sync_core.py / sync_merge_gui.py from earlier).
@@ -54,8 +54,8 @@ import torch
 from scipy.spatial.transform import Rotation as Rot
 from torch.utils.data import DataLoader, Dataset
 
-from model import PoseTCN, compute_receptive_field, pose_loss
-from windowing import build_windows, compute_norm_stats, load_sessions, split_sessions
+from Models.TCN.model import PoseTCN, compute_receptive_field, pose_loss
+from Models.TCN.windowing import build_windows, compute_norm_stats, load_sessions, split_sessions
 
 
 # --------------------------------------------------------------------------

@@ -1,0 +1,162 @@
+{
+  "matched": [
+    "Cart 10",
+    "Cart 11",
+    "Cart 12",
+    "Cart 13",
+    "Still 10",
+    "Still 8",
+    "Still 9",
+    "Testing 2",
+    "Walk 10",
+    "Walk 11",
+    "Walk 6",
+    "Walk 7",
+    "Walk 8",
+    "Walk 9"
+  ],
+  "missing_gt_for_imu": [],
+  "missing_imu_for_gt": [],
+  "results": [
+    {
+      "key": "Cart 10",
+      "imu_path": "Data/IMU_Data2/IMU_Cart 10.csv",
+      "gt_path": "Data/GT_Data2/GT_Cart 10.csv",
+      "status": "ok",
+      "offset_s": 4.857190052932623,
+      "quality": 0.27889184281180507,
+      "flagged_drift": false,
+      "n_rows": 6851
+    },
+    {
+      "key": "Cart 11",
+      "imu_path": "Data/IMU_Data2/IMU_Cart 11.csv",
+      "gt_path": "Data/GT_Data2/GT_Cart 11.csv",
+      "status": "ok",
+      "offset_s": 3.5983312235228535,
+      "quality": 0.2748401915342851,
+      "flagged_drift": false,
+      "n_rows": 7023
+    },
+    {
+      "key": "Cart 12",
+      "imu_path": "Data/IMU_Data2/IMU_Cart 12.csv",
+      "gt_path": "Data/GT_Data2/GT_Cart 12.csv",
+      "status": "ok",
+      "offset_s": -1.757001054757974,
+      "quality": 0.7641036994001843,
+      "flagged_drift": false,
+      "n_rows": 7476
+    },
+    {
+      "key": "Cart 13",
+      "imu_path": "Data/IMU_Data2/IMU_Cart 13.csv",
+      "gt_path": "Data/GT_Data2/GT_Cart 13.csv",
+      "status": "ok",
+      "offset_s": 2.051820211671907,
+      "quality": 0.2866095009773244,
+      "flagged_drift": false,
+      "n_rows": 7532
+    },
+    {
+      "key": "Still 10",
+      "imu_path": "Data/IMU_Data2/IMU_Still 10.csv",
+      "gt_path": "Data/GT_Data2/GT_Still 10.csv",
+      "status": "ok",
+      "offset_s": 4.0817453678076125,
+      "quality": 0.7122975373643976,
+      "flagged_drift": false,
+      "n_rows": 8556
+    },
+    {
+      "key": "Still 8",
+      "imu_path": "Data/IMU_Data2/IMU_Still 8.csv",
+      "gt_path": "Data/GT_Data2/GT_Still 8.csv",
+      "status": "ok",
+      "offset_s": 2.1294964083260455,
+      "quality": 0.9524627875843018,
+      "flagged_drift": false,
+      "n_rows": 6490
+    },
+    {
+      "key": "Still 9",
+      "imu_path": "Data/IMU_Data2/IMU_Still 9.csv",
+      "gt_path": "Data/GT_Data2/GT_Still 9.csv",
+      "status": "ok",
+      "offset_s": 2.0184983495529023,
+      "quality": 0.7457572672062064,
+      "flagged_drift": false,
+      "n_rows": 8458
+    },
+    {
+      "key": "Testing 2",
+      "imu_path": "Data/IMU_Data2/IMU_Testing 2.csv",
+      "gt_path": "Data/GT_Data2/GT_Testing 2.csv",
+      "status": "ok",
+      "offset_s": 1.4409311005053762,
+      "quality": 0.8819863263480993,
+      "flagged_drift": false,
+      "n_rows": 2402
+    },
+    {
+      "key": "Walk 10",
+      "imu_path": "Data/IMU_Data2/IMU_Walk 10.csv",
+      "gt_path": "Data/GT_Data2/GT_Walk 10.csv",
+      "status": "ok",
+      "offset_s": 3.6518277363679146,
+      "quality": 0.5612914832250941,
+      "flagged_drift": false,
+      "n_rows": 7745
+    },
+    {
+      "key": "Walk 11",
+      "imu_path": "Data/IMU_Data2/IMU_Walk 11.csv",
+      "gt_path": "Data/GT_Data2/GT_Walk 11.csv",
+      "status": "ok",
+      "offset_s": 3.6827951088795614,
+      "quality": 0.8595030413823954,
+      "flagged_drift": true,
+      "n_rows": 7064
+    },
+    {
+      "key": "Walk 6",
+      "imu_path": "Data/IMU_Data2/IMU_Walk 6.csv",
+      "gt_path": "Data/GT_Data2/GT_Walk 6.csv",
+      "status": "ok",
+      "offset_s": 3.312061716622916,
+      "quality": 0.6977610010581152,
+      "flagged_drift": false,
+      "n_rows": 8603
+    },
+    {
+      "key": "Walk 7",
+      "imu_path": "Data/IMU_Data2/IMU_Walk 7.csv",
+      "gt_path": "Data/GT_Data2/GT_Walk 7.csv",
+      "status": "ok",
+      "offset_s": 3.0447984253103364,
+      "quality": 0.866472668941697,
+      "flagged_drift": false,
+      "n_rows": 9212
+    },
+    {
+      "key": "Walk 8",
+      "imu_path": "Data/IMU_Data2/IMU_Walk 8.csv",
+      "gt_path": "Data/GT_Data2/GT_Walk 8.csv",
+      "status": "ok",
+      "offset_s": 2.4321950437179054,
+      "quality": 0.22783021278816742,
+      "flagged_drift": false,
+      "n_rows": 7603
+    },
+    {
+      "key": "Walk 9",
+      "imu_path": "Data/IMU_Data2/IMU_Walk 9.csv",
+      "gt_path": "Data/GT_Data2/GT_Walk 9.csv",
+      "status": "ok",
+      "offset_s": 4.044739593056259,
+      "quality": 0.3464010920167288,
+      "flagged_drift": false,
+      "n_rows": 7907
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "data_dir": "./synced_sessions",
+  "pattern": "synced_*.csv",
+  "window": 30,
+  "stride": 10,
+  "batch_size": 64,
+  "epochs": 50,
+  "lr": 0.001,
+  "channels": "16,16,32,32",
+  "kernel_size": 5,
+  "dropout": 0.4,
+  "val_fraction": 0.2,
+  "no_mag": false,
+  "no_quat": false,
+  "no_zupt": false,
+  "zupt_accel_band": [
+    0.9,
+    1.1
+  ],
+  "zupt_accel_std": 0.06,
+  "zupt_gyro_thresh": 8.0,
+  "seed": 0,
+  "out_dir": "hybrid_tcn_output"
+}
