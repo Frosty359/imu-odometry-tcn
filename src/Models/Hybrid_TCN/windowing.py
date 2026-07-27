@@ -23,6 +23,7 @@ train_tcn.py for the full explanation.
 
 import glob
 import os
+import re
 
 import numpy as np
 import pandas as pd
@@ -38,6 +39,40 @@ ACCEL_BIAS = ["imu_accel_bias_x", "imu_accel_bias_y", "imu_accel_bias_z"]
 GYRO_BIAS = ["imu_gyro_bias_x", "imu_gyro_bias_y", "imu_gyro_bias_z"]
 MAG_BIAS = ["imu_mag_bias_x", "imu_mag_bias_y", "imu_mag_bias_z"]
 
+# The synced CSVs store imu_accel_* in g (bias-corrected |a| ~= 1.0 at rest,
+# not ~9.81) and imu_gyro_* in deg/s (bias-corrected |gyro| reaches several
+# hundred during swing phase, not O(1-10) rad/s). Verified empirically against
+# synced_Walk_7.csv: stationary-ish accel norm ~1.0, peak gyro norm ~630.
+# Everything downstream (train_tcn.py's double_integrate_baseline, which
+# subtracts a literal 9.81 m/s^2, and its WindowDataset augmentation, whose
+# accel_jitter/gyro_jitter docstrings are stated in m/s^2 and rad/s) already
+# assumes SI units, so we convert once here at the source rather than
+# special-casing every consumer.
+G_MPS2 = 9.80665
+
+
+def _gyro_integrate(gyro, dt):
+    """Pure gyro integration from an arbitrary identity reference at row 0
+    -- NOT tied to GT or to the IMU's own (yaw-unreliable) AHRS, self
+    -contained in the sense that it only needs this session's own gyro
+    stream, exactly like what's available in real deployment. r[t].apply(v)
+    re-expresses a vector v (given in the body frame at row t) in the body
+    frame at row 0. This is what train_tcn.py's rotation-correction head
+    treats as its baseline, and what windowing uses to give every timestep's
+    lin_accel a single common reference frame within a window (see
+    build_windows). Runs once per session at load time (~0.5s per 9k
+    samples) -- cheap relative to everything else, so it isn't optimized
+    further, but it's cached on the Session rather than recomputed per call.
+    """
+    n = len(gyro)
+    quats = np.empty((n, 4))
+    quats[0] = [0.0, 0.0, 0.0, 1.0]
+    cur = Rot.identity()
+    for t in range(1, n):
+        cur = cur * Rot.from_rotvec(gyro[t] * dt)
+        quats[t] = cur.as_quat()
+    return Rot.from_quat(quats)
+
 
 class Session:
     """One synced recording: bias-corrected IMU features + GT pose arrays."""
@@ -52,6 +87,8 @@ class Session:
 
         accel = df[FEATURE_GROUPS["accel"]].to_numpy() - df[ACCEL_BIAS].to_numpy()
         gyro = df[FEATURE_GROUPS["gyro"]].to_numpy() - df[GYRO_BIAS].to_numpy()
+        accel = accel * G_MPS2          # g -> m/s^2
+        gyro = np.radians(gyro)         # deg/s -> rad/s
         feats = [accel, gyro]
         names = ["accel_x", "accel_y", "accel_z", "gyro_x", "gyro_y", "gyro_z"]
 
@@ -63,12 +100,29 @@ class Session:
             else:
                 use_mag = False  # file doesn't have it; silently skip
 
-        if use_quat:
-            if all(c in df.columns for c in FEATURE_GROUPS["quat"]):
-                feats.append(df[FEATURE_GROUPS["quat"]].to_numpy())
-                names += ["quat_w", "quat_x", "quat_y", "quat_z"]
-            else:
-                use_quat = False
+        if use_quat and all(c in df.columns for c in FEATURE_GROUPS["quat"]):
+            quat_wxyz = df[FEATURE_GROUPS["quat"]].to_numpy()
+            
+            # Convert to scipy Rotation (xyzw order)
+            rots = Rot.from_quat(quat_wxyz[:, [1, 2, 3, 0]])
+            
+            # World gravity vector [0, 0, 1] rotated into body frame
+            # g_body = R^-1 * g_world
+            g_world = np.array([0.0, 0.0, 1.0])
+            g_body = rots.inv().apply(g_world)  # Shape: (N, 3)
+            
+            feats.append(g_body.astype(np.float32))
+            names += ["g_body_x", "g_body_y", "g_body_z"]
+
+            # Gravity-compensated linear acceleration, still in the
+            # (time-varying) body frame: accel is specific force, i.e.
+            # gravity + true linear acceleration. g_body*G_MPS2 is gravity's
+            # contribution, so subtracting it leaves (approximately) just the
+            # motion-caused part -- the part that's actually informative
+            # for dpos. Both terms are already in m/s^2 at this point.
+            lin_accel = accel - g_body * G_MPS2
+            feats.append(lin_accel.astype(np.float32))
+            names += ["lin_accel_x", "lin_accel_y", "lin_accel_z"]
 
         self.path = path
         self.feat = np.concatenate(feats, axis=1).astype(np.float32)  # (N, C)
@@ -78,22 +132,12 @@ class Session:
         gt_quat_wxyz = df[["gt_quat_w", "gt_quat_x", "gt_quat_y", "gt_quat_z"]].to_numpy()
         self.gt_rot = Rot.from_quat(gt_quat_wxyz[:, [1, 2, 3, 0]])  # scipy wants xyzw
 
-        # Onboard (IMU-fused) orientation, kept separate from the use_quat feature
-        # flag above -- this is available even when quat isn't used as a *model
-        # input*, because it's also usable as the reference frame for position
-        # targets (see build_windows' frame_source param). sync_core.py always
-        # writes these columns regardless of how the session was synced.
-        imu_quat_cols = ["imu_quat_w", "imu_quat_x", "imu_quat_y", "imu_quat_z"]
-        if all(c in df.columns for c in imu_quat_cols):
-            imu_quat_wxyz = df[imu_quat_cols].to_numpy()
-            norm = np.linalg.norm(imu_quat_wxyz, axis=1, keepdims=True)
-            imu_quat_wxyz = imu_quat_wxyz / norm
-            self.imu_rot = Rot.from_quat(imu_quat_wxyz[:, [1, 2, 3, 0]])
-        else:
-            self.imu_rot = None
-
         if np.isnan(self.feat).any():
             raise ValueError(f"{path}: NaNs in feature columns -- check the synced file")
+
+        dt = float(np.median(np.diff(self.t)))
+        self.r_cum = _gyro_integrate(gyro, dt)
+        self.lin_accel_session = self.r_cum.apply(lin_accel) if use_quat and "lin_accel_x" in names else None
 
     def __len__(self):
         return len(self.t)
@@ -103,67 +147,120 @@ def load_sessions(data_dir, pattern="synced_*.csv", use_mag=True, use_quat=True)
     paths = sorted(glob.glob(os.path.join(data_dir, pattern)))
     if not paths:
         raise FileNotFoundError(f"No files matching {pattern!r} in {data_dir}")
-    return [Session(p, use_mag=use_mag, use_quat=use_quat) for p in paths]
+    
+    sessions = []
+    expected_features = None
+    
+    for p in paths:
+        sess = Session(p, use_mag=use_mag, use_quat=use_quat)
+        
+        # Enforce that every file has the exact same feature configuration
+        if expected_features is None:
+            expected_features = sess.feature_names
+        elif sess.feature_names != expected_features:
+            raise ValueError(
+                f"\n[Feature Mismatch Error]\n"
+                f"File: {p}\n"
+                f"Expected features ({len(expected_features)}): {expected_features}\n"
+                f"Found features ({len(sess.feature_names)}): {sess.feature_names}\n"
+                f"Check if this file is missing magnetometer (mag) or quaternion (quat) columns!"
+            )
+            
+        sessions.append(sess)
+        
+    return sessions
 
 
-def build_windows(session, window, stride, frame_source="gt"):
+def window_feature_names(session):
+    """session.feature_names describes session.feat's columns; build_windows
+    appends 3 more (lin_accel_win0_*) when available, so this is what X's
+    channels actually are. Use this for logging/printing, not
+    session.feature_names, if you want an accurate channel count/list."""
+    if session.lin_accel_session is not None:
+        return session.feature_names + ["lin_accel_win0_x", "lin_accel_win0_y", "lin_accel_win0_z"]
+    return list(session.feature_names)
+
+
+def build_windows(session, window, stride):
     """Build (input, target) pairs for one session.
 
-    frame_source: which orientation defines the reference frame that
-    dpos_local is expressed in.
-      "gt"  (default) -- use GT orientation at the window's start. This is
-            what the original (position+rotation) model was trained on and
-            expects; unchanged from before this parameter existed.
-      "imu" -- use the onboard IMU-fused quaternion at the window's start
-            instead. Use this for a model that will predict position only
-            and get its orientation from the onboard quaternion at inference
-            time (rather than a learned/chained rotation) -- matching the
-            target's frame to what's actually available at inference avoids
-            a train/inference mismatch that would otherwise leak into the
-            reconstructed position.
-    In both cases the displacement itself (gt_pos[e] - gt_pos[s]) is always
-    true ground truth; only the frame it's expressed in changes. q_rel (the
-    rotation target) is always GT-based regardless, since it's only used by
-    the original rotation-predicting model.
-
     Returns:
-        X          (M, window, C)  float32 -- raw (unnormalized) IMU features
-        dpos_local (M, 3)          float64 -- position delta in start-frame
-        q_rel      (M, 4)          float64 -- relative rotation, wxyz order
-        starts     (M,)            int     -- GT row index of each window start
+        X              (M, window, C)  float32 -- input IMU features. When
+                       the session has lin_accel_* (use_quat=True), C is 3
+                       larger than len(session.feature_names): the trailing
+                       3 channels are lin_accel_win0_{x,y,z}, the
+                       gravity-compensated body-frame acceleration
+                       re-expressed in THIS WINDOW's own starting frame at
+                       every timestep (via this window's own gyro stream --
+                       self-contained, no GT). This hands the network a
+                       signal that's already in one consistent frame across
+                       the window, instead of making it discover "track my
+                       own rotation since window-start and re-project" on
+                       its own. See window_feature_names() for the matching
+                       channel names.
+        dpos_local     (M, 3)  float64 -- position delta in start-frame (target)
+        q_rel          (M, 4)  float64 -- relative rotation, wxyz (target)
+        starts         (M,)    int     -- GT row index of each window start
+        vel_true       (M, 3)  float64 -- true velocity AT THE WINDOW END, in
+                       the window-start frame (finite-differenced GT
+                       position). Auxiliary target for the velocity head.
+        q_rel_baseline (M, 4)  float64 -- GYRO-ONLY relative rotation
+                       estimate, wxyz -- a self-contained (GT-free) physics
+                       baseline. Empirically this alone already gets within
+                       ~8% of the true rotation magnitude over a 1s/100-
+                       sample window (checked against synced_Walk_7.csv), so
+                       the rotation head predicts a small CORRECTION to this
+                       rather than the raw rotation. There is deliberately
+                       no equivalent dpos_baseline/vel_baseline here: the
+                       same check for position found the double-integration
+                       residual is already LARGER than the raw target by 10
+                       samples (0.1s) in -- even using ground-truth
+                       orientation -- so treating it as a correction target
+                       would make position harder to learn, not easier. See
+                       the note above WindowDataset in train_tcn.py.
     """
-    if frame_source == "gt":
-        frame_rot = session.gt_rot
-    elif frame_source == "imu":
-        if session.imu_rot is None:
-            raise ValueError(f"{session.path}: frame_source='imu' requested but this "
-                              f"session has no imu_quat_* columns")
-        frame_rot = session.imu_rot
-    else:
-        raise ValueError(f"frame_source must be 'gt' or 'imu', got {frame_source!r}")
-
     n = len(session)
     if n <= window:
-        return (np.empty((0, window, session.feat.shape[1]), dtype=np.float32),
-                np.empty((0, 3)), np.empty((0, 4)), np.empty((0,), dtype=int))
+        empty_C = session.feat.shape[1] + (3 if session.lin_accel_session is not None else 0)
+        return (np.empty((0, window, empty_C), dtype=np.float32),
+                np.empty((0, 3)), np.empty((0, 4)), np.empty((0,), dtype=int),
+                np.empty((0, 3)), np.empty((0, 4)))
 
     starts = np.arange(0, n - window, stride)
-    X = np.stack([session.feat[s:s + window] for s in starts])
+    dt = float(np.median(np.diff(session.t)))
+    world_vel = np.gradient(session.gt_pos, dt, axis=0)
 
-    dpos_local = np.empty((len(starts), 3))
-    q_rel = np.empty((len(starts), 4))
+    M = len(starts)
+    dpos_local = np.empty((M, 3))
+    q_rel = np.empty((M, 4))
+    vel_true = np.empty((M, 3))
+    q_rel_baseline = np.empty((M, 4))
+    has_lin_accel = session.lin_accel_session is not None
+    lin_accel_win0 = np.empty((M, window, 3), dtype=np.float32) if has_lin_accel else None
+
     for k, s in enumerate(starts):
         e = s + window - 1
-        q0_frame = frame_rot[s]
-        dpos_local[k] = q0_frame.inv().apply(session.gt_pos[e] - session.gt_pos[s])
-
-        q0_gt = session.gt_rot[s]
-        q1_gt = session.gt_rot[e]
-        rel = q0_gt.inv() * q1_gt
+        q0 = session.gt_rot[s]
+        q1 = session.gt_rot[e]
+        dpos_local[k] = q0.inv().apply(session.gt_pos[e] - session.gt_pos[s])
+        rel = q0.inv() * q1
         xyzw = rel.as_quat()
         q_rel[k] = xyzw[[3, 0, 1, 2]]  # store as wxyz for consistency with rest of pipeline
 
-    return X.astype(np.float32), dpos_local, q_rel, starts
+        vel_true[k] = q0.inv().apply(world_vel[e])
+
+        r_s_inv = session.r_cum[s].inv()
+        rel_baseline = r_s_inv * session.r_cum[e]
+        q_rel_baseline[k] = rel_baseline.as_quat()[[3, 0, 1, 2]]
+
+        if has_lin_accel:
+            lin_accel_win0[k] = r_s_inv.apply(session.lin_accel_session[s:s + window])
+
+    X = np.stack([session.feat[s:s + window] for s in starts]).astype(np.float32)
+    if has_lin_accel:
+        X = np.concatenate([X, lin_accel_win0], axis=2)
+
+    return X, dpos_local, q_rel, starts, vel_true, q_rel_baseline
 
 
 class SessionView:
@@ -177,8 +274,9 @@ class SessionView:
         self.t = parent.t[lo:hi]
         self.gt_pos = parent.gt_pos[lo:hi]
         self.gt_rot = parent.gt_rot[lo:hi]
-        self.imu_rot = parent.imu_rot[lo:hi] if parent.imu_rot is not None else None
         self.feature_names = parent.feature_names
+        self.r_cum = parent.r_cum[lo:hi]
+        self.lin_accel_session = parent.lin_accel_session[lo:hi] if parent.lin_accel_session is not None else None
 
     def __len__(self):
         return len(self.t)
@@ -191,21 +289,79 @@ def split_session_by_time(session, val_fraction=0.2):
     return SessionView(session, 0, n_train), SessionView(session, n_train, n)
 
 
-def split_sessions(sessions, val_fraction=0.2, seed=0):
+def _infer_category(path):
+    """Best-effort activity-type label from a filename like
+    'synced_Drop 12.csv' -> 'Drop', 'synced_Walk_7.csv' -> 'Walk'. Used only
+    to stratify train/val splits so every fold gets a proportional slice of
+    every activity type, not just of the pooled total. If a filename
+    doesn't match the '<name><sep><number>' pattern, it falls back to
+    treating the whole stem as its own one-off category -- stratification
+    then degrades gracefully to roughly the old unstratified behavior for
+    those files rather than erroring."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    stem = re.sub(r'^synced_', '', stem)
+    m = re.match(r'^(.*?)[\s_]*\d+$', stem)
+    return m.group(1).strip() if m else stem
+
+
+def _stratified_folds(sessions, k_folds, seed):
+    """Group session indices by inferred category, shuffle within each
+    category, then round-robin each category's shuffled indices across
+    k_folds buckets. A category with fewer sessions than k_folds simply
+    leaves some folds without any of it (unavoidable -- there aren't
+    enough sessions to go around), but every fold still gets as even a
+    share as the category sizes allow, instead of leaving it to chance."""
+    rng = np.random.RandomState(seed)
+    groups = {}
+    for i, s in enumerate(sessions):
+        groups.setdefault(_infer_category(s.path), []).append(i)
+
+    folds = [[] for _ in range(k_folds)]
+    for idxs in groups.values():
+        idxs = np.array(idxs)
+        rng.shuffle(idxs)
+        for f, chunk in enumerate(np.array_split(idxs, k_folds)):
+            folds[f].extend(int(i) for i in chunk)
+    return folds
+
+
+def split_sessions(sessions, val_fraction=0.2, seed=0, stratify=True):
     """Returns (train_sessions, val_sessions).
 
     With >=2 sessions: holds out whole session(s) for validation -- the
     safest option, since it guarantees no overlapping window leaks between
-    train and val.
+    train and val. When stratify=True (default) and sessions span more
+    than one inferred activity category (see _infer_category), the held
+    -out sessions are drawn proportionally from every category instead of
+    from a single unstratified pool -- otherwise an unlucky draw can hold
+    out all-or-nothing of a minority category.
     With exactly 1 session: falls back to a contiguous time-based split
     (train = first portion, val = last portion) so at least the two halves
     don't share any windows either.
     """
     if len(sessions) >= 2:
-        rng = np.random.RandomState(seed)
-        order = rng.permutation(len(sessions))
         n_val = max(1, int(round(len(sessions) * val_fraction)))
-        val_idx = set(order[:n_val].tolist())
+        if stratify:
+            rng = np.random.RandomState(seed)
+            groups = {}
+            for i, s in enumerate(sessions):
+                groups.setdefault(_infer_category(s.path), []).append(i)
+            val_idx = set()
+            # proportional share per category, rounded, then top up/trim to hit n_val exactly
+            quotas = {cat: max(1, round(len(idxs) * val_fraction)) for cat, idxs in groups.items()}
+            for cat, idxs in groups.items():
+                idxs = np.array(idxs)
+                rng.shuffle(idxs)
+                val_idx.update(int(i) for i in idxs[:quotas[cat]])
+            val_idx = list(val_idx)
+            rng.shuffle(val_idx)
+            if len(val_idx) > n_val:
+                val_idx = val_idx[:n_val]
+            val_idx = set(val_idx)
+        else:
+            rng = np.random.RandomState(seed)
+            order = rng.permutation(len(sessions))
+            val_idx = set(order[:n_val].tolist())
         train_sessions = [s for i, s in enumerate(sessions) if i not in val_idx]
         val_sessions = [s for i, s in enumerate(sessions) if i in val_idx]
         return train_sessions, val_sessions
@@ -214,6 +370,40 @@ def split_sessions(sessions, val_fraction=0.2, seed=0):
         return [train], [val]
 
 
+def kfold_split_sessions(sessions, k_folds=5, seed=0, stratify=True):
+    """
+    Yields (fold_idx, train_sessions, val_sessions) for K folds, splitting
+    at the whole-session level to prevent window leakage across folds.
+
+    stratify=True (default): folds are balanced by inferred activity
+    category (see _infer_category) rather than drawn from one pooled
+    random shuffle. Matters most when categories are unevenly sized --
+    e.g. 52 'Drop' sessions next to 10 'Still' ones -- where a plain random
+    split can (and, checked against this repo's actual file list, did)
+    leave a fold with only 1 session of a whole category. That makes that
+    fold's val loss noisy almost by definition (one session's quirks swing
+    the whole number) independent of how well the model is actually
+    generalizing. Pass stratify=False to get the previous behavior back.
+    """
+    if len(sessions) < k_folds:
+        raise ValueError(
+            f"Cannot perform {k_folds}-fold CV with only {len(sessions)} sessions. "
+            f"Set --k-folds <= {len(sessions)}."
+        )
+
+    if stratify:
+        folds = _stratified_folds(sessions, k_folds, seed)
+    else:
+        rng = np.random.RandomState(seed)
+        permuted_indices = rng.permutation(len(sessions))
+        folds = [f.tolist() for f in np.array_split(permuted_indices, k_folds)]
+
+    for fold_idx, val_indices in enumerate(folds):
+        val_idx_set = set(val_indices)
+        train_sessions = [s for i, s in enumerate(sessions) if i not in val_idx_set]
+        val_sessions = [s for i, s in enumerate(sessions) if i in val_idx_set]
+        yield fold_idx + 1, train_sessions, val_sessions
+
 def compute_norm_stats(X_list):
     """Per-channel mean/std computed over a list of (M,window,C) arrays (train sessions only)."""
     all_flat = np.concatenate([X.reshape(-1, X.shape[-1]) for X in X_list if len(X)], axis=0)
@@ -221,3 +411,112 @@ def compute_norm_stats(X_list):
     std = all_flat.std(axis=0)
     std[std < 1e-8] = 1.0
     return mean.astype(np.float32), std.astype(np.float32)
+
+
+def naive_integration_chained_trajectory(session, window):
+    """Chain the naive double-integration baseline (the same dpos_baseline
+    /q_rel_baseline build_windows() computes, at non-overlapping
+    stride=window) into a full trajectory exactly the way train_tcn.py's
+    reconstruct_and_plot() chains MODEL predictions. Self-contained: only
+    uses this session's own gyro/accel (via session.r_cum/lin_accel_session),
+    no ground truth involved except for the known starting pose, same as
+    the model's own chaining. Returns (pred_pos, gt_pos, checkpoint_rows)
+    or None if the session is too short for one window or lacks
+    lin_accel_* (use_quat=True required).
+    """
+    n = len(session)
+    if n <= window or session.lin_accel_session is None:
+        return None
+    dt = float(np.median(np.diff(session.t)))
+    vel_session = np.cumsum(session.lin_accel_session * dt, axis=0)
+    pos_session = np.cumsum(vel_session * dt, axis=0)
+
+    starts = np.arange(0, n - window, window)  # non-overlapping, matches reconstruct_and_plot
+    p = session.gt_pos[starts[0]].copy()
+    q = session.gt_rot[starts[0]]
+    pred_pos = [p.copy()]
+    checkpoint_rows = [starts[0]]
+    for s in starts:
+        e = s + window - 1
+        n_steps = e - s
+        r_s_inv = session.r_cum[s].inv()
+        dpos_b = r_s_inv.apply((pos_session[e] - pos_session[s]) - vel_session[s] * (n_steps * dt))
+        qrel_b = session.r_cum[s].inv() * session.r_cum[e]
+        p = p + q.apply(dpos_b)
+        q = q * qrel_b
+        pred_pos.append(p.copy())
+        checkpoint_rows.append(e)
+
+    return np.array(pred_pos), session.gt_pos[checkpoint_rows], checkpoint_rows
+
+
+def naive_integration_chained_rmse(session, window):
+    """RMSE-only convenience wrapper around naive_integration_chained_trajectory
+    -- without this, a model's chained trajectory RMSE has no baseline to be
+    judged against; "3.8m RMSE" means nothing on its own. Returns None if
+    the session is too short/missing lin_accel_* (see
+    naive_integration_chained_trajectory)."""
+    result = naive_integration_chained_trajectory(session, window)
+    if result is None:
+        return None
+    pred_pos, gt_pos, _ = result
+    return float(np.sqrt(np.mean(np.sum((pred_pos - gt_pos) ** 2, axis=1))))
+
+
+def naive_integration_baseline_report(session, window, stride):
+    """Diagnostic only -- NOT used for training targets. Reports how a plain
+    double integration of this session's accel (gravity-compensated,
+    self-contained gyro-only rotation) compares to the true dpos, at the
+    given window length. Confirms the dpos_baseline finding documented in
+    build_windows()'s docstring, on whatever session/window you pass in, so
+    you can sanity check it's not specific to one file before trusting it.
+    Position/velocity residual are usually WORSE than the raw target itself
+    (100%+) even at short horizons -- that's expected, not a bug; it's why
+    this repo doesn't build a dpos correction target the way it does for
+    rotation. Returns a dict of the summary numbers (also printed).
+    """
+    n = len(session)
+    if n <= window:
+        print("  (session too short for this window -- skipping baseline report)")
+        return None
+
+    dt = float(np.median(np.diff(session.t)))
+    lin_accel_session = session.lin_accel_session
+    if lin_accel_session is None:
+        print("  (session has no lin_accel_* -- load with use_quat=True to get this report)")
+        return None
+
+    vel_session = np.cumsum(lin_accel_session * dt, axis=0)
+    pos_session = np.cumsum(vel_session * dt, axis=0)
+    world_vel = np.gradient(session.gt_pos, dt, axis=0)
+
+    starts = np.arange(0, n - window, stride)
+    dpos_err, dpos_raw, vel_err, vel_raw = [], [], [], []
+    for s in starts:
+        e = s + window - 1
+        n_steps = e - s
+        q0 = session.gt_rot[s]
+        r_s_inv = session.r_cum[s].inv()
+
+        dpos_true = q0.inv().apply(session.gt_pos[e] - session.gt_pos[s])
+        dpos_baseline = r_s_inv.apply((pos_session[e] - pos_session[s]) - vel_session[s] * (n_steps * dt))
+        dpos_err.append(np.linalg.norm(dpos_true - dpos_baseline))
+        dpos_raw.append(np.linalg.norm(dpos_true))
+
+        vel_true = q0.inv().apply(world_vel[e])
+        vel_baseline = r_s_inv.apply(vel_session[e] - vel_session[s])
+        vel_err.append(np.linalg.norm(vel_true - vel_baseline))
+        vel_raw.append(np.linalg.norm(vel_true))
+
+    dpos_err, dpos_raw = np.array(dpos_err), np.array(dpos_raw)
+    vel_err, vel_raw = np.array(vel_err), np.array(vel_raw)
+    result = {
+        "dpos_raw_mean": float(dpos_raw.mean()), "dpos_resid_mean": float(dpos_err.mean()),
+        "vel_raw_mean": float(vel_raw.mean()), "vel_resid_mean": float(vel_err.mean()),
+    }
+    print(f"  naive double-integration baseline @ window={window} ({window*dt:.2f}s), {os.path.basename(session.path)}:")
+    print(f"    position: raw |dpos|={result['dpos_raw_mean']:.4f} m  vs  baseline residual={result['dpos_resid_mean']:.4f} m "
+          f"({100*result['dpos_resid_mean']/result['dpos_raw_mean']:.0f}% of raw)")
+    print(f"    velocity: raw |vel|={result['vel_raw_mean']:.4f} m/s vs  baseline residual={result['vel_resid_mean']:.4f} m/s "
+          f"({100*result['vel_resid_mean']/result['vel_raw_mean']:.0f}% of raw)")
+    return result

@@ -63,12 +63,19 @@ class Session:
             else:
                 use_mag = False  # file doesn't have it; silently skip
 
-        if use_quat:
-            if all(c in df.columns for c in FEATURE_GROUPS["quat"]):
-                feats.append(df[FEATURE_GROUPS["quat"]].to_numpy())
-                names += ["quat_w", "quat_x", "quat_y", "quat_z"]
-            else:
-                use_quat = False
+        if use_quat and all(c in df.columns for c in FEATURE_GROUPS["quat"]):
+            quat_wxyz = df[FEATURE_GROUPS["quat"]].to_numpy()
+            
+            # Convert to scipy Rotation (xyzw order)
+            rots = Rot.from_quat(quat_wxyz[:, [1, 2, 3, 0]])
+            
+            # World gravity vector [0, 0, 1] rotated into body frame
+            # g_body = R^-1 * g_world
+            g_world = np.array([0.0, 0.0, 1.0])
+            g_body = rots.inv().apply(g_world)  # Shape: (N, 3)
+            
+            feats.append(g_body.astype(np.float32))
+            names += ["g_body_x", "g_body_y", "g_body_z"]
 
         self.path = path
         self.feat = np.concatenate(feats, axis=1).astype(np.float32)  # (N, C)
@@ -190,6 +197,27 @@ def split_sessions(sessions, val_fraction=0.2, seed=0):
         train, val = split_session_by_time(sessions[0], val_fraction=val_fraction)
         return [train], [val]
 
+
+def kfold_split_sessions(sessions, k_folds=5, seed=0):
+    """
+    Yields (train_sessions, val_sessions) for K folds, splitting at the
+    whole-session level to prevent window leakage across folds.
+    """
+    if len(sessions) < k_folds:
+        raise ValueError(
+            f"Cannot perform {k_folds}-fold CV with only {len(sessions)} sessions. "
+            f"Set --k-folds <= {len(sessions)}."
+        )
+
+    rng = np.random.RandomState(seed)
+    permuted_indices = rng.permutation(len(sessions))
+    folds = np.array_split(permuted_indices, k_folds)
+
+    for fold_idx, val_indices_arr in enumerate(folds):
+        val_idx_set = set(val_indices_arr)
+        train_sessions = [s for i, s in enumerate(sessions) if i not in val_idx_set]
+        val_sessions = [s for i, s in enumerate(sessions) if i in val_idx_set]
+        yield fold_idx + 1, train_sessions, val_sessions
 
 def compute_norm_stats(X_list):
     """Per-channel mean/std computed over a list of (M,window,C) arrays (train sessions only)."""

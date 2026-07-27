@@ -48,11 +48,11 @@ class TemporalBlock(nn.Module):
             nn.Conv1d(n_inputs, n_outputs, kernel_size, padding=padding, dilation=dilation),
             Chomp1d(padding),
             nn.ReLU(),
-            nn.Dropout(dropout),
+            nn.Dropout1d(dropout),
             nn.Conv1d(n_outputs, n_outputs, kernel_size, padding=padding, dilation=dilation),
             Chomp1d(padding),
             nn.ReLU(),
-            nn.Dropout(dropout),
+            nn.Dropout1d(dropout),
         )
         # 1x1 conv to match channel counts for the residual add, only when needed
         self.downsample = nn.Conv1d(n_inputs, n_outputs, 1) if n_inputs != n_outputs else None
@@ -97,14 +97,13 @@ class PoseTCN(nn.Module):
         self.tcn = TemporalConvNet(num_inputs, list(num_channels), kernel_size=kernel_size, dropout=dropout)
         feat_dim = num_channels[-1]
         self.pos_head = nn.Sequential(
-            nn.Linear(feat_dim, 32), nn.ReLU(), nn.Linear(32, 3)
+            nn.Linear(feat_dim, 32), nn.ReLU(), nn.Dropout(dropout), nn.Linear(32, 3)
         )
         self.rot_head = nn.Sequential(
-            nn.Linear(feat_dim, 32), nn.ReLU(), nn.Linear(32, 4)
+            nn.Linear(feat_dim, 32), nn.ReLU(), nn.Dropout(dropout), nn.Linear(32, 4)
         )
 
     def forward(self, x):
-        # x: (batch, channels, time)
         feats = self.tcn(x)                # (batch, feat_dim, time)
         last = feats[:, :, -1]             # features at the most recent timestep
         dpos = self.pos_head(last)         # (batch, 3)
@@ -130,7 +129,11 @@ def quaternion_loss(q_pred, q_true):
 
 
 def pose_loss(dpos_pred, dpos_true, drot_pred, drot_true, rot_weight=1.0):
-    pos_loss = torch.nn.functional.mse_loss(dpos_pred, dpos_true)
+    pos_loss = torch.nn.functional.smooth_l1_loss(
+        dpos_pred,
+        dpos_true,
+        beta=1e-3
+    )
     rot_loss = quaternion_loss(drot_pred, drot_true)
     total = pos_loss + rot_weight * rot_loss
     return total, pos_loss.detach(), rot_loss.detach()

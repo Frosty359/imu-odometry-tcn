@@ -90,27 +90,56 @@ def compute_receptive_field(kernel_size, num_levels):
 
 
 class PoseTCN(nn.Module):
-    """IMU window (batch, channels, time) -> (dpos [batch,3], drot unit-quat [batch,4])"""
+    """IMU window (batch, channels, time) -> (dpos [batch,3], vel [batch,3],
+    drot_error unit-quat [batch,4]).
+
+    dpos and vel are RAW (not baseline-corrected) position/velocity change
+    over the window -- see the note in train_tcn.py for why: a naive
+    double-integration baseline was tested and its residual error is
+    already LARGER than the raw target within the first 0.1s of a window
+    (even given perfect ground-truth orientation), so "predict a correction
+    to it" doesn't reduce the difficulty of the position/velocity task the
+    way it does for rotation. vel is still predicted, and fed into the
+    position head as extra context (a light cascade -- "what velocity do
+    you think this was" informing "what displacement do you think this
+    was"), and doubles as an auxiliary multi-task loss (see pose_loss)
+    which tends to help the shared backbone even without a literal
+    baseline-correction framing.
+
+    drot_error, by contrast, IS a correction: windowing.py's
+    build_windows() also returns q_rel_baseline, a self-contained
+    (GT-free) gyro-only integration that empirically already lands within
+    ~8% of the true rotation magnitude over a 1s window -- so this head
+    only has to learn a small, usually-near-identity residual quaternion
+    on top of that, rather than the raw rotation. See train_tcn.py for how
+    q_rel_baseline is composed with this to get the final prediction.
+    """
 
     def __init__(self, num_inputs, num_channels=(32, 32, 64, 64), kernel_size=3, dropout=0.2):
         super().__init__()
         self.tcn = TemporalConvNet(num_inputs, list(num_channels), kernel_size=kernel_size, dropout=dropout)
         feat_dim = num_channels[-1]
+        self.vel_head = nn.Sequential(
+            nn.Linear(feat_dim, 32), nn.ReLU(), nn.Dropout(dropout), nn.Linear(32, 3)
+        )
         self.pos_head = nn.Sequential(
-            nn.Linear(feat_dim, 32), nn.ReLU(), nn.Linear(32, 3)
+            nn.Linear(feat_dim + 3, 32), nn.ReLU(), nn.Dropout(dropout), nn.Linear(32, 3)
         )
         self.rot_head = nn.Sequential(
-            nn.Linear(feat_dim, 32), nn.ReLU(), nn.Linear(32, 4)
+            nn.Linear(feat_dim, 32), nn.ReLU(), nn.Dropout(dropout), nn.Linear(32, 4)
         )
 
     def forward(self, x):
-        # x: (batch, channels, time)
         feats = self.tcn(x)                # (batch, feat_dim, time)
         last = feats[:, :, -1]             # features at the most recent timestep
-        dpos = self.pos_head(last)         # (batch, 3)
-        drot_raw = self.rot_head(last)     # (batch, 4)
-        drot = drot_raw / drot_raw.norm(dim=-1, keepdim=True).clamp(min=1e-8)
-        return dpos, drot
+
+        vel = self.vel_head(last)                          # (batch, 3)
+        dpos = self.pos_head(torch.cat([last, vel], dim=-1))  # (batch, 3)
+
+        drot_error_raw = self.rot_head(last)  # (batch, 4)
+        drot_error = drot_error_raw / drot_error_raw.norm(dim=-1, keepdim=True).clamp(min=1e-8)
+
+        return dpos, vel, drot_error
 
 
 def quaternion_loss(q_pred, q_true):
@@ -129,40 +158,24 @@ def quaternion_loss(q_pred, q_true):
     return (1.0 - dot.abs()).mean()
 
 
-def pose_loss(dpos_pred, dpos_true, drot_pred, drot_true, rot_weight=1.0):
-    pos_loss = torch.nn.functional.mse_loss(dpos_pred, dpos_true)
+def pose_loss(dpos_pred, dpos_true, drot_pred, drot_true, rot_weight=1.0,
+              vel_pred=None, vel_true=None, vel_weight=0.0):
+    """pos_loss/rot_loss combination is unchanged. If vel_pred/vel_true are
+    given, also folds in a velocity term (same smooth-L1 shape as position)
+    weighted by vel_weight. Always returns a 4-tuple; the 4th element is
+    None when vel wasn't used, so a caller doing `loss, p, r, v = ...` still
+    works either way (just check `v is not None` before using it)."""
+    pos_loss = torch.nn.functional.smooth_l1_loss(
+        dpos_pred,
+        dpos_true,
+        beta=1e-3
+    )
     rot_loss = quaternion_loss(drot_pred, drot_true)
     total = pos_loss + rot_weight * rot_loss
-    return total, pos_loss.detach(), rot_loss.detach()
 
+    vel_loss = None
+    if vel_pred is not None:
+        vel_loss = torch.nn.functional.smooth_l1_loss(vel_pred, vel_true, beta=1e-3)
+        total = total + vel_weight * vel_loss
 
-class PositionTCN(nn.Module):
-    """Position-only variant: same TCN backbone as PoseTCN, but no rotation
-    head. Rotation isn't predicted at all -- use the onboard IMU quaternion
-    directly at inference time instead (it's still fed in as an *input*
-    feature here, same as PoseTCN, just not used as an output target).
-
-    This exists as a separate class rather than a flag on PoseTCN so an
-    existing PoseTCN checkpoint stays fully valid and untouched -- nothing
-    about the original class changes.
-    """
-
-    def __init__(self, num_inputs, num_channels=(32, 32, 64, 64), kernel_size=3, dropout=0.2):
-        super().__init__()
-        self.tcn = TemporalConvNet(num_inputs, list(num_channels), kernel_size=kernel_size, dropout=dropout)
-        feat_dim = num_channels[-1]
-        self.pos_head = nn.Sequential(
-            nn.Linear(feat_dim, 32), nn.ReLU(), nn.Linear(32, 3)
-        )
-
-    def forward(self, x):
-        # x: (batch, channels, time)
-        feats = self.tcn(x)          # (batch, feat_dim, time)
-        last = feats[:, :, -1]       # features at the most recent timestep
-        dpos = self.pos_head(last)   # (batch, 3)
-        return dpos
-
-
-def position_loss(dpos_pred, dpos_true):
-    loss = torch.nn.functional.mse_loss(dpos_pred, dpos_true)
-    return loss, loss.detach()
+    return total, pos_loss.detach(), rot_loss.detach(), (vel_loss.detach() if vel_loss is not None else None)

@@ -71,8 +71,8 @@ ANIMATION_SPEED = 3.4  # Increased from 3.0 for faster playback
 # Folder containing model.py / windowing.py (from the training scripts), and
 # the checkpoint produced by train_tcn.py. Adjust these if your layout differs.
 MODEL_DIR = "/src/Models"
-TCN_CHECKPOINT_PATH = "tcn_output/best_model.pt"
-HYBRID_TCN_CHECKPOINT_PATH = "hybrid_tcn_output/best_model.pt"
+TCN_CHECKPOINT_PATH = "tcn_output/fold_5/best_model.pt"
+HYBRID_TCN_CHECKPOINT_PATH = "hybrid_tcn_output/fold_5/best_model.pt"
 
 # ==========================================
 # GLOBAL STATE
@@ -223,16 +223,11 @@ class XIMUEstimator(PositionEstimator):
         return pos, quat
 
 class TCNEstimator(PositionEstimator):
-    """Runs a trained TCN (see Models/train_tcn.py) over the recording buffer.
+    """Runs a trained TCN / PoseTCN over the recording buffer.
 
-    Loaded lazily on first use, so the rest of the visualizer still works
-    fine even if torch isn't installed or the checkpoint isn't there yet --
-    you'll only see an error if you actually switch to TCN mode.
-
-    Feature preprocessing here must exactly match what windowing.py did at
-    training time: raw sensor reading minus bias, NO other unit conversion
-    (no *GRAVITY, no radians conversion -- that's XIMUEstimator's own
-    physics, not what the TCN was trained on).
+    Loaded lazily on first use. Dynamically detects whether the checkpoint
+    was trained with the 2-head or 3-head PoseTCN architecture, applies target
+    un-normalization (dpos_mean, dpos_std), and reconstructs local trajectory.
     """
 
     def __init__(self, checkpoint_path=TCN_CHECKPOINT_PATH):
@@ -241,51 +236,86 @@ class TCNEstimator(PositionEstimator):
         self.config = None
         self.mean = None
         self.std = None
+        self.dpos_mean = None
+        self.dpos_std = None
         self.device = None
         self._torch = None
 
     def _ensure_loaded(self):
         if self.model is not None:
             return True
-        try:
-            if MODEL_DIR not in sys.path:
-                sys.path.insert(0, MODEL_DIR)
-            import torch
-            from Models.TCN.model import PoseTCN
-        except Exception as e:
-            print(f"❌ TCN unavailable -- couldn't import torch/model.py from {MODEL_DIR}: {e}")
+
+        model_dir_abs = os.path.abspath(MODEL_DIR)
+        print(f"Looking for model.py in: {model_dir_abs}  (exists: {os.path.isdir(model_dir_abs)})")
+        if not os.path.exists(self.checkpoint_path):
+            print(f"TCN checkpoint not found: {self.checkpoint_path}")
+            print("   Train one with train_tcn.py first, or update TCN_CHECKPOINT_PATH.")
             return False
 
-        if not os.path.exists(self.checkpoint_path):
-            print(f"❌ TCN checkpoint not found: {self.checkpoint_path}")
-            print("   Train one with train_tcn.py first, or update TCN_CHECKPOINT_PATH.")
+        try:
+            if model_dir_abs not in sys.path:
+                sys.path.insert(0, model_dir_abs)
+            import torch
+            self._torch = torch
+        except Exception as e:
+            print(f"TCN unavailable -- couldn't import torch: {e}")
             return False
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ckpt = torch.load(self.checkpoint_path, map_location=device, weights_only=False)
         cfg = ckpt["config"]
-        model = PoseTCN(num_inputs=cfg["num_inputs"], num_channels=cfg["channels"],
-                         kernel_size=cfg["kernel_size"], dropout=cfg["dropout"]).to(device)
-        model.load_state_dict(ckpt["model_state"])
+        state_dict = ckpt["model_state"]
+
+        # Check if checkpoint was saved with a 3-head architecture (has vel_head)
+        has_vel_head = any("vel_head" in key for key in state_dict.keys())
+
+        try:
+            if has_vel_head:
+                from Models.Hybrid_TCN.model import PoseTCN
+            else:
+                try:
+                    from Models.TCN.model import PoseTCN
+                except ImportError:
+                    from Models.Hybrid_TCN.model import PoseTCN
+        except Exception as e:
+            print(f"Could not import PoseTCN architecture: {e}")
+            return False
+
+        model = PoseTCN(
+            num_inputs=cfg["num_inputs"],
+            num_channels=cfg["channels"],
+            kernel_size=cfg["kernel_size"],
+            dropout=cfg.get("dropout", 0.2)
+        ).to(device)
+
+        try:
+            model.load_state_dict(state_dict)
+        except Exception as e:
+            print(f"Failed loading state_dict for PoseTCN: {e}")
+            return False
+
         model.eval()
 
         self.model = model
         self.config = cfg
         self.mean = ckpt["norm_mean"]
         self.std = ckpt["norm_std"]
+        self.dpos_mean = ckpt.get("dpos_mean", np.zeros((1, 3)))
+        self.dpos_std = ckpt.get("dpos_std", np.ones((1, 3)))
         self.device = device
-        self._torch = torch
+
         print(f"✓ TCN loaded from {self.checkpoint_path}")
         print(f"  window={cfg['window']}, features={cfg['feature_names']}")
         return True
 
     def _build_features(self, data):
-        """data: list of (accel, gyro, mag, quat, ts) tuples. Returns (N,C)
-        float32 array with columns in the exact order the checkpoint expects."""
+        """data: list of (accel, gyro, mag, quat, ts) tuples."""
+        from scipy.spatial.transform import Rotation as Rot
+
         accel = np.array([s[0] for s in data]) - accel_bias
         gyro  = np.array([s[1] for s in data]) - gyro_bias
         mag   = np.array([s[2] for s in data]) - mag_bias
-        quat  = np.array([s[3] for s in data])
+        quat  = np.array([s[3] for s in data])  # expected wxyz
 
         channel_map = {
             "accel_x": accel[:, 0], "accel_y": accel[:, 1], "accel_z": accel[:, 2],
@@ -293,11 +323,31 @@ class TCNEstimator(PositionEstimator):
             "mag_x":   mag[:, 0],   "mag_y":   mag[:, 1],   "mag_z":   mag[:, 2],
             "quat_w":  quat[:, 0],  "quat_x":  quat[:, 1],  "quat_y":  quat[:, 2],  "quat_z": quat[:, 3],
         }
-        missing = [n for n in self.config["feature_names"] if n not in channel_map]
+
+        feature_names = self.config["feature_names"]
+
+        # Dynamically calculate gravity vector / linear acceleration if required
+        if any(name.startswith(("g_body", "lin_accel")) for name in feature_names):
+            rots = Rot.from_quat(quat[:, [1, 2, 3, 0]])  # xyzw order for scipy
+            g_body = rots.inv().apply(np.array([0.0, 0.0, 1.0]))
+
+            channel_map["g_body_x"], channel_map["g_body_y"], channel_map["g_body_z"] = (
+                g_body[:, 0], g_body[:, 1], g_body[:, 2]
+            )
+
+            lin_accel = accel - g_body * 9.80665
+            channel_map["lin_accel_x"], channel_map["lin_accel_y"], channel_map["lin_accel_z"] = (
+                lin_accel[:, 0], lin_accel[:, 1], lin_accel[:, 2]
+            )
+
+        missing = [n for n in feature_names if n not in channel_map and not n.startswith("lin_accel_win0")]
         if missing:
             raise ValueError(f"Model expects features not available live: {missing}")
-        cols = [channel_map[name] for name in self.config["feature_names"]]
-        return np.stack(cols, axis=1).astype(np.float32)
+
+        base_cols = [channel_map[name] for name in feature_names if not name.startswith("lin_accel_win0")]
+        feat_base = np.stack(base_cols, axis=1).astype(np.float32)
+
+        return feat_base, quat
 
     def estimate(self, recording_buffer):
         if not self._ensure_loaded():
@@ -315,24 +365,47 @@ class TCNEstimator(PositionEstimator):
         torch = self._torch
 
         t = np.array([s[4] for s in data])
-        t = t - t[0]  # relative time, matches the 'time' column convention used in training
-        feat = self._build_features(data)
+        t = t - t[0]
 
-        N = len(feat)
-        starts = np.arange(0, N - window, window)  # non-overlapping chain, same as train_tcn.py's evaluation
+        feat_base, quat_all = self._build_features(data)
 
-        X = np.stack([feat[s:s + window] for s in starts])                    # (M, window, C)
+        N = len(feat_base)
+        starts = np.arange(0, N - window, window)
+
+        feature_names = self.config["feature_names"]
+        has_win0 = any(n.startswith("lin_accel_win0") for n in feature_names)
+
+        # Assemble sliding windows
+        windows = []
+        for s in starts:
+            w_feat = feat_base[s:s + window]
+            if has_win0:
+                accel_idx = [feature_names.index(f"lin_accel_{c}") for c in ['x', 'y', 'z']]
+                lin_accel_w = w_feat[:, accel_idx]
+                rots_w = Rot.from_quat(quat_all[s:s + window][:, [1, 2, 3, 0]])
+                r_s_inv = Rot.from_quat(quat_all[s][[1, 2, 3, 0]]).inv()
+
+                lin_accel_win0 = r_s_inv.apply(rots_w.apply(lin_accel_w))
+                w_feat = np.concatenate([w_feat, lin_accel_win0], axis=1)
+            windows.append(w_feat)
+
+        X = np.stack(windows)
         Xn = (X - self.mean) / self.std
-        xb = torch.from_numpy(Xn.astype(np.float32)).transpose(1, 2).to(self.device)  # (M, C, window)
+        xb = torch.from_numpy(Xn.astype(np.float32)).transpose(1, 2).to(self.device)
 
         with torch.no_grad():
-            dpos_pred, qrel_pred = self.model(xb)
-        dpos_pred = dpos_pred.cpu().numpy().astype(np.float64)
+            out = self.model(xb)
+            if len(out) == 3:
+                dpos_pred_norm, _, qrel_pred = out
+            else:
+                dpos_pred_norm, qrel_pred = out
+
+        dpos_pred_norm = dpos_pred_norm.cpu().numpy().astype(np.float64)
         qrel_pred = qrel_pred.cpu().numpy().astype(np.float64)
 
-        # Chain predicted per-window deltas starting from an assumed pose: origin
-        # position, onboard quaternion at t=0 as initial orientation (there's no
-        # ground truth available live, unlike train_tcn.py's evaluation).
+        # Un-normalize predicted position deltas back to physical meters
+        dpos_pred = (dpos_pred_norm * self.dpos_std) + self.dpos_mean
+
         quat0 = data[starts[0]][3]  # [w, x, y, z]
         p = np.zeros(3)
         q = Rot.from_quat(quat0[[1, 2, 3, 0]])
@@ -352,40 +425,41 @@ class TCNEstimator(PositionEstimator):
         checkpoint_pos = np.array(checkpoint_pos)
         checkpoint_quat = np.array(checkpoint_quat)
 
-        # Interpolate the sparse per-window chain back onto every sample timestamp,
-        # so playback is smooth instead of jumping once per window.
+        # Interpolate position chain across all sample timestamps
         traj = np.column_stack([np.interp(t, checkpoint_t, checkpoint_pos[:, i]) for i in range(3)])
         rots_ckpt = Rot.from_quat(checkpoint_quat[:, [1, 2, 3, 0]])
         slerp = Slerp(checkpoint_t, rots_ckpt)
         t_clamped = np.clip(t, checkpoint_t.min(), checkpoint_t.max())
         quats = slerp(t_clamped).as_quat()[:, [3, 0, 1, 2]]  # xyzw -> wxyz
 
-        print(f"✓ TCN estimate: {len(checkpoint_t) - 1} window(s) chained over {N} samples "
-              f"({N - 1 - starts[-1] - (window - 1)} trailing sample(s) held at the last pose)")
+        print(f"✓ TCN estimate: {len(checkpoint_t) - 1} window(s) chained over {N} samples")
         return traj, quats
 
 class HybridTCNEstimator(PositionEstimator):
-    """Position-only TCN (see Models/train_hybrid_tcn.py) + ZUPT. Rotation is
-    NOT predicted here -- it's read directly from the onboard IMU quaternion
-    for every sample, which is simpler AND was found to outperform a learned
-    rotation head. ZUPT thresholds are read from the checkpoint (saved at
-    training time) so live behavior matches whatever was actually evaluated
-    offline, rather than a second hardcoded copy that could drift out of sync.
+    """Position TCN estimator updated for PoseTCN backbone (without ZUPT).
+    
+    Reads model predictions for windowed position deltas, un-normalizes using
+    checkpoint target statistics (dpos_mean, dpos_std), and integrates
+    trajectory using onboard orientation.
     """
- 
+
     def __init__(self, checkpoint_path=HYBRID_TCN_CHECKPOINT_PATH):
         self.checkpoint_path = checkpoint_path
         self.model = None
         self.config = None
         self.mean = None
         self.std = None
+        self.dpos_mean = None
+        self.dpos_std = None
+        self.vel_mean = None
+        self.vel_std = None
         self.device = None
         self._torch = None
- 
+
     def _ensure_loaded(self):
         if self.model is not None:
             return True
- 
+
         model_dir_abs = os.path.abspath(MODEL_DIR)
         print(f"Looking for model.py in: {model_dir_abs}  (exists: {os.path.isdir(model_dir_abs)})")
         if os.path.isdir(model_dir_abs):
@@ -396,65 +470,95 @@ class HybridTCNEstimator(PositionEstimator):
                 print(f"  files actually in that folder: {present}")
         else:
             print(f"  MODEL_DIR doesn't exist -- update MODEL_DIR near the top of this file.")
- 
+
         try:
             if model_dir_abs not in sys.path:
                 sys.path.insert(0, model_dir_abs)
             import torch
-            from Models.Hybrid_TCN.model import PositionTCN
+            from Models.Hybrid_TCN.model import PoseTCN
         except Exception as e:
-            print(f"❌ Hybrid TCN unavailable -- couldn't import torch/model.py: {e}")
+            print(f"Hybrid TCN unavailable -- couldn't import torch/model.py: {e}")
             return False
- 
+
         if not os.path.exists(self.checkpoint_path):
-            print(f"❌ Hybrid TCN checkpoint not found: {self.checkpoint_path}")
+            print(f"Hybrid TCN checkpoint not found: {self.checkpoint_path}")
             print("   Train one with train_hybrid_tcn.py first, or update HYBRID_TCN_CHECKPOINT_PATH.")
             return False
- 
+
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         ckpt = torch.load(self.checkpoint_path, map_location=device, weights_only=False)
         cfg = ckpt["config"]
-        if cfg.get("model_type") != "position_only":
-            print(f"⚠ {self.checkpoint_path} doesn't look like a position-only checkpoint "
-                  f"(model_type={cfg.get('model_type')!r}) -- did HYBRID_TCN_CHECKPOINT_PATH "
-                  f"get pointed at the original TCN's checkpoint by mistake?")
-        model = PositionTCN(num_inputs=cfg["num_inputs"], num_channels=cfg["channels"],
-                             kernel_size=cfg["kernel_size"], dropout=cfg["dropout"]).to(device)
+
+        model = PoseTCN(
+            num_inputs=cfg["num_inputs"],
+            num_channels=cfg["channels"],
+            kernel_size=cfg["kernel_size"],
+            dropout=cfg.get("dropout", 0.2)
+        ).to(device)
+
         model.load_state_dict(ckpt["model_state"])
         model.eval()
- 
+
         self.model = model
         self.config = cfg
         self.mean = ckpt["norm_mean"]
         self.std = ckpt["norm_std"]
+        self.dpos_mean = ckpt.get("dpos_mean", np.zeros((1, 3)))
+        self.dpos_std = ckpt.get("dpos_std", np.ones((1, 3)))
+        self.vel_mean = ckpt.get("vel_mean", np.zeros((1, 3)))
+        self.vel_std = ckpt.get("vel_std", np.ones((1, 3)))
         self.device = device
         self._torch = torch
-        print(f"✓ Hybrid TCN loaded from {self.checkpoint_path}")
-        print(f"  window={cfg['window']}, features={cfg['feature_names']}, zupt={cfg.get('zupt')}")
+
+        print(f"Hybrid TCN loaded from {self.checkpoint_path}")
+        print(f"  window={cfg['window']}, features={cfg['feature_names']}")
         return True
- 
+
     def _build_features(self, data):
+        from scipy.spatial.transform import Rotation as Rot
+
         accel = np.array([s[0] for s in data]) - accel_bias
         gyro  = np.array([s[1] for s in data]) - gyro_bias
         mag   = np.array([s[2] for s in data]) - mag_bias
-        quat  = np.array([s[3] for s in data])
- 
+        quat  = np.array([s[3] for s in data])  # expected wxyz
+
         channel_map = {
             "accel_x": accel[:, 0], "accel_y": accel[:, 1], "accel_z": accel[:, 2],
             "gyro_x":  gyro[:, 0],  "gyro_y":  gyro[:, 1],  "gyro_z":  gyro[:, 2],
             "mag_x":   mag[:, 0],   "mag_y":   mag[:, 1],   "mag_z":   mag[:, 2],
             "quat_w":  quat[:, 0],  "quat_x":  quat[:, 1],  "quat_y":  quat[:, 2],  "quat_z": quat[:, 3],
         }
-        missing = [n for n in self.config["feature_names"] if n not in channel_map]
+
+        feature_names = self.config["feature_names"]
+
+        # Derive g_body and lin_accel if required by checkpoint feature config
+        if any(name.startswith(("g_body", "lin_accel")) for name in feature_names):
+            rots = Rot.from_quat(quat[:, [1, 2, 3, 0]])  # xyzw order for scipy
+            g_body = rots.inv().apply(np.array([0.0, 0.0, 1.0]))
+
+            channel_map["g_body_x"], channel_map["g_body_y"], channel_map["g_body_z"] = (
+                g_body[:, 0], g_body[:, 1], g_body[:, 2]
+            )
+
+            # Subtract gravity contribution (assumes accel in m/s^2)
+            lin_accel = accel - g_body * 9.80665
+            channel_map["lin_accel_x"], channel_map["lin_accel_y"], channel_map["lin_accel_z"] = (
+                lin_accel[:, 0], lin_accel[:, 1], lin_accel[:, 2]
+            )
+
+        missing = [n for n in feature_names if n not in channel_map and not n.startswith("lin_accel_win0")]
         if missing:
             raise ValueError(f"Model expects features not available live: {missing}")
-        cols = [channel_map[name] for name in self.config["feature_names"]]
-        return np.stack(cols, axis=1).astype(np.float32), accel, gyro
- 
+
+        base_cols = [channel_map[name] for name in feature_names if not name.startswith("lin_accel_win0")]
+        feat_base = np.stack(base_cols, axis=1).astype(np.float32)
+
+        return feat_base, quat
+
     def estimate(self, recording_buffer):
         if not self._ensure_loaded():
             return None, None
- 
+
         window = self.config["window"]
         with data_lock:
             if len(recording_buffer) < window + 1:
@@ -462,56 +566,67 @@ class HybridTCNEstimator(PositionEstimator):
                       f"have {len(recording_buffer)}).")
                 return None, None
             data = recording_buffer.copy()
- 
-        from Models.Hybrid_TCN.model import compute_receptive_field  # noqa: F401 (import kept local, mirrors TCNEstimator style)
-        from Models.Hybrid_TCN.zupt import apply_zupt, is_stationary_window
+
         torch = self._torch
- 
+        from scipy.spatial.transform import Rotation as Rot
+
         t = np.array([s[4] for s in data])
         t = t - t[0]
-        feat, accel_bc, gyro_bc = self._build_features(data)
-        quat_all = np.array([s[3] for s in data])  # onboard quaternion, every sample -- used directly, no chaining
- 
-        N = len(feat)
-        starts = np.arange(0, N - window, window)  # non-overlapping, matches train_hybrid_tcn.py's evaluation
- 
-        X = np.stack([feat[s:s + window] for s in starts])
+
+        feat_base, quat_all = self._build_features(data)
+
+        N = len(feat_base)
+        starts = np.arange(0, N - window, window)
+
+        feature_names = self.config["feature_names"]
+        has_win0 = any(n.startswith("lin_accel_win0") for n in feature_names)
+
+        # Assemble per-window feature arrays
+        windows = []
+        for s in starts:
+            w_feat = feat_base[s:s + window]
+            if has_win0:
+                # Re-project lin_accel into window's initial start frame
+                accel_idx = [feature_names.index(f"lin_accel_{c}") for c in ['x', 'y', 'z']]
+                lin_accel_w = w_feat[:, accel_idx]
+                rots_w = Rot.from_quat(quat_all[s:s + window][:, [1, 2, 3, 0]])
+                r_s_inv = Rot.from_quat(quat_all[s][[1, 2, 3, 0]]).inv()
+
+                lin_accel_win0 = r_s_inv.apply(rots_w.apply(lin_accel_w))
+                w_feat = np.concatenate([w_feat, lin_accel_win0], axis=1)
+            windows.append(w_feat)
+
+        X = np.stack(windows)
         Xn = (X - self.mean) / self.std
-        xb = torch.from_numpy(Xn.astype(np.float32)).transpose(1, 2).to(self.device)  # (M, C, window)
- 
+        xb = torch.from_numpy(Xn.astype(np.float32)).transpose(1, 2).to(self.device)
+
         with torch.no_grad():
-            dpos_pred = self.model(xb)
-        dpos_pred = dpos_pred.cpu().numpy().astype(np.float64)
- 
-        zupt_kwargs = self.config.get("zupt", {}) or {}
-        n_clamped = 0
-        for k, s in enumerate(starts):
-            still = is_stationary_window(accel_bc[s:s + window], gyro_bc[s:s + window], **zupt_kwargs)
-            n_clamped += int(still)
-            dpos_pred[k] = apply_zupt(dpos_pred[k], still)
- 
-        from scipy.spatial.transform import Rotation as Rot
+            dpos_pred_norm, vel_pred_norm, drot_error_pred = self.model(xb)
+
+        dpos_pred_norm = dpos_pred_norm.cpu().numpy().astype(np.float64)
+
+        # Un-normalize delta position using saved target scaling stats
+        dpos_pred = (dpos_pred_norm * self.dpos_std) + self.dpos_mean
+
         p = np.zeros(3)
         checkpoint_t = [t[starts[0]]]
         checkpoint_pos = [p.copy()]
         for k in range(len(starts)):
-            q_frame = Rot.from_quat(quat_all[starts[k]][[1, 2, 3, 0]])  # onboard quat at THIS window's start
+            q_frame = Rot.from_quat(quat_all[starts[k]][[1, 2, 3, 0]])  # onboard quat at window start
             p = p + q_frame.apply(dpos_pred[k])
             checkpoint_t.append(t[starts[k] + window - 1])
             checkpoint_pos.append(p.copy())
+
         checkpoint_t = np.array(checkpoint_t)
         checkpoint_pos = np.array(checkpoint_pos)
- 
-        # position: interpolate the sparse per-window chain back onto every sample timestamp
+
+        # Interpolate position chain across all sample timestamps
         traj = np.column_stack([np.interp(t, checkpoint_t, checkpoint_pos[:, i]) for i in range(3)])
-        # rotation: no chaining needed at all -- just the onboard quaternion, per sample, directly
         quats = quat_all
- 
-        print(f"✓ Hybrid TCN estimate: {len(starts)} window(s), ZUPT clamped "
-              f"{n_clamped}/{len(starts)} ({100 * n_clamped / len(starts):.0f}%), "
+
+        print(f"✓ Hybrid TCN estimate: {len(starts)} window(s), "
               f"rotation from onboard quaternion directly")
         return traj, quats
- 
 
 estimators = {
     "ximu": XIMUEstimator(),
@@ -716,12 +831,12 @@ def save_raw_data_to_file(filename=None):
             with open(filepath, "w", encoding="utf-8") as f:
                 json.dump(payload, f, indent=2)
 
-        print(f"\n💾 Saved {len(data_copy)} samples → {filepath}")
-        update_fig_status(f"💾 Successfully saved to {filename}!", success=True)
+        print(f"\nSaved {len(data_copy)} samples → {filepath}")
+        update_fig_status(f"Successfully saved to {filename}!", success=True)
         
     except Exception as e:
-        print(f"❌ Save failed: {e}")
-        update_fig_status(f"❌ Save failed: {e}", success=False)
+        print(f"Save failed: {e}")
+        update_fig_status(f"Save failed: {e}", success=False)
 
 def load_raw_data_from_file():
     """Prompt user via Tkinter popup for a file, load data (JSON or CSV) into recording_buffer, then auto-process."""
@@ -769,8 +884,8 @@ def load_raw_data_from_file():
         selected_filename = os.path.basename(filepath)
         
     except Exception as e:
-        print(f"❌ Graphical interface error: {e}")
-        update_fig_status("❌ Popup window error", success=False)
+        print(f"Graphical interface error: {e}")
+        update_fig_status("Popup window error", success=False)
         return
 
     # 3. Handle Parsing Based on File Extension
@@ -787,7 +902,7 @@ def load_raw_data_from_file():
                 first_line = f.readline().strip()
 
             if first_line.startswith("Objects"):
-                print(f"🎬 Detected Vicon Ground Truth File: {selected_filename}")
+                print(f"Detected Vicon Ground Truth File: {selected_filename}")
                 if is_comparison_mode:
                     rebuild_standard_layout()
                 parse_and_prepare_vicon_data(filepath)
@@ -877,8 +992,8 @@ def load_raw_data_from_file():
                     meta = {"duration_s": round(duration, 2)}
 
         except Exception as e:
-            print(f"❌ CSV Load failed: {e}")
-            update_fig_status("❌ CSV Load failed: Corrupted file", success=False)
+            print(f"CSV Load failed: {e}")
+            update_fig_status("CSV Load failed: Corrupted file", success=False)
             return
         
     else:
@@ -1042,7 +1157,7 @@ def serial_reader():
         ser.flushInput()
         print(f"✓ Connected to {SERIAL_PORT}")
     except Exception as e:
-        print(f"❌ Serial Error: Could not open port {SERIAL_PORT}. Is it in use? {e}")
+        print(f"Serial Error: Could not open port {SERIAL_PORT}. Is it in use? {e}")
         return
 
     print("Calibrating... keep device still")
@@ -1081,7 +1196,7 @@ def serial_reader():
                         print(f"{'='*60}\n")
                         
                         is_recording = True
-                        print("🔴 Recording started automatically... Press 'T' to stop\n")
+                        print("Recording started automatically... Press 'T' to stop\n")
                     continue
                 
                 if is_recording:
@@ -1123,7 +1238,7 @@ def run_multi_model_comparison(gt_positions):
         if estimator is None:
             continue
             
-        print(f"🔄 Executing: {name}...")
+        print(f"Executing: {name}...")
         pos, quat = estimator.estimate(recording_buffer)
         if pos is not None:
             pos = pos - pos[0]
@@ -1147,7 +1262,7 @@ def run_multi_model_comparison(gt_positions):
             }
             print(f"   ✓ Success! Mean ATE: {np.mean(err):.3f} m | Max Drift: {np.max(err):.3f} m")
         else:
-            print(f"   ❌ Execution failed or PyTorch missing.")
+            print(f"   Execution failed or PyTorch missing.")
             
     animation_frame = 0
     is_animating = True
@@ -1605,7 +1720,7 @@ def update_plot(frame):
         fig.suptitle(status, fontsize=14, fontweight='bold', color='orange')
     elif is_recording:
         duration = len(recording_buffer) / SAMPLE_RATE
-        status = f"🔴 RECORDING... {duration:.1f}s ({len(recording_buffer)} samples)"
+        status = f"RECORDING... {duration:.1f}s ({len(recording_buffer)} samples)"
         fig.suptitle(status, fontsize=14, fontweight='bold', color='red')
     elif is_animating and processed_trajectory is not None:
         progress = (animation_frame / len(processed_trajectory)) * 100
@@ -1706,7 +1821,7 @@ def on_key(event):
         calibration_buffer_gyro.clear()
         calibration_buffer_mag.clear()
         is_calibrating = True
-        print("\n🔄 Recalibrating... keep device still")
+        print("\nRecalibrating... keep device still")
         print(f"Will start recording automatically after calibration ({CALIBRATION_SAMPLES} samples)\n")
     
     elif event.key in ['t', 'T']:
@@ -1728,7 +1843,7 @@ def on_key(event):
 
     elif event.key in ['m', 'M']:
         current = "tcn" if current == "ximu" else "ximu"
-        print(f"\n🔀 Switched estimator to: {current}\n")
+        print(f"\nSwitched estimator to: {current}\n")
         update_fig_status(f"Estimator switched to: {current}", success=True)
 
         if not is_recording and len(recording_buffer) > 0:
@@ -1749,17 +1864,17 @@ def on_key(event):
         is_recording = False
         is_animating = False
         animation_frame = 0
-        print("\n🗑 Cleared\n")
+        print("\nCleared\n")
 
     elif event.key in ['j', 'J']:
         if is_recording:
-            print("⚠ Still recording — press 'T' first to stop, then 'J' to save")
+            print("Still recording — press 'T' first to stop, then 'J' to save")
             return
         save_raw_data_to_file()
 
     elif event.key in ['n', 'N']:
         if is_recording:
-            print("⚠ Stop recording first ('T') before loading")
+            print("Stop recording first ('T') before loading")
             return
         
         global ani
@@ -1782,7 +1897,7 @@ def on_key(event):
         
         # Cycle through modes: 3D -> 2D XY -> Z vs T -> Error vs T
         view_mode = (view_mode + 1) % 7
-        print(f"🔄 Cycling comparison view to: {view_modes_names[view_mode]}")
+        print(f"Cycling comparison view to: {view_modes_names[view_mode]}")
         update_fig_status(f"View: {view_modes_names[view_mode]}", success=True)
         
         # Re-grid subplots dynamically based on the updated viewing mode

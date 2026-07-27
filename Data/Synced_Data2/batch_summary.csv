@@ -1,0 +1,8 @@
+key,status,offset_s,quality,flagged_drift,n_rows,imu_path,gt_path
+Throw 20,FAILED: zero-size array to reduction operation minimum which has no identity,,,,,Data/IMU_Data2/IMU_Throw 20.csv,Data/GT_Data2/GT_Throw 20.csv
+Throw 21,FAILED: zero-size array to reduction operation minimum which has no identity,,,,,Data/IMU_Data2/IMU_Throw 21.csv,Data/GT_Data2/GT_Throw 21.csv
+Throw 22,FAILED: zero-size array to reduction operation minimum which has no identity,,,,,Data/IMU_Data2/IMU_Throw 22.csv,Data/GT_Data2/GT_Throw 22.csv
+Throw 23,FAILED: zero-size array to reduction operation minimum which has no identity,,,,,Data/IMU_Data2/IMU_Throw 23.csv,Data/GT_Data2/GT_Throw 23.csv
+Throw 24,FAILED: zero-size array to reduction operation minimum which has no identity,,,,,Data/IMU_Data2/IMU_Throw 24.csv,Data/GT_Data2/GT_Throw 24.csv
+Throw 25,FAILED: zero-size array to reduction operation minimum which has no identity,,,,,Data/IMU_Data2/IMU_Throw 25.csv,Data/GT_Data2/GT_Throw 25.csv
+Throw 26,FAILED: zero-size array to reduction operation minimum which has no identity,,,,,Data/IMU_Data2/IMU_Throw 26.csv,Data/GT_Data2/GT_Throw 26.csv

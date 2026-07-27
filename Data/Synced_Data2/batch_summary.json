@@ -1,0 +1,57 @@
+{
+  "matched": [
+    "Throw 20",
+    "Throw 21",
+    "Throw 22",
+    "Throw 23",
+    "Throw 24",
+    "Throw 25",
+    "Throw 26"
+  ],
+  "missing_gt_for_imu": [],
+  "missing_imu_for_gt": [],
+  "results": [
+    {
+      "key": "Throw 20",
+      "imu_path": "Data/IMU_Data2/IMU_Throw 20.csv",
+      "gt_path": "Data/GT_Data2/GT_Throw 20.csv",
+      "status": "FAILED: zero-size array to reduction operation minimum which has no identity"
+    },
+    {
+      "key": "Throw 21",
+      "imu_path": "Data/IMU_Data2/IMU_Throw 21.csv",
+      "gt_path": "Data/GT_Data2/GT_Throw 21.csv",
+      "status": "FAILED: zero-size array to reduction operation minimum which has no identity"
+    },
+    {
+      "key": "Throw 22",
+      "imu_path": "Data/IMU_Data2/IMU_Throw 22.csv",
+      "gt_path": "Data/GT_Data2/GT_Throw 22.csv",
+      "status": "FAILED: zero-size array to reduction operation minimum which has no identity"
+    },
+    {
+      "key": "Throw 23",
+      "imu_path": "Data/IMU_Data2/IMU_Throw 23.csv",
+      "gt_path": "Data/GT_Data2/GT_Throw 23.csv",
+      "status": "FAILED: zero-size array to reduction operation minimum which has no identity"
+    },
+    {
+      "key": "Throw 24",
+      "imu_path": "Data/IMU_Data2/IMU_Throw 24.csv",
+      "gt_path": "Data/GT_Data2/GT_Throw 24.csv",
+      "status": "FAILED: zero-size array to reduction operation minimum which has no identity"
+    },
+    {
+      "key": "Throw 25",
+      "imu_path": "Data/IMU_Data2/IMU_Throw 25.csv",
+      "gt_path": "Data/GT_Data2/GT_Throw 25.csv",
+      "status": "FAILED: zero-size array to reduction operation minimum which has no identity"
+    },
+    {
+      "key": "Throw 26",
+      "imu_path": "Data/IMU_Data2/IMU_Throw 26.csv",
+      "gt_path": "Data/GT_Data2/GT_Throw 26.csv",
+      "status": "FAILED: zero-size array to reduction operation minimum which has no identity"
+    }
+  ]
+}

@@ -36,7 +36,7 @@ predict local motion, integrate to get global position.
 
 USAGE
 -----
-    python3 src/Models/TCN/train_tcn.py --data-dir Data/Synced_Data --epochs 50
+    python3 src/Models/TCN/train_tcn.py --data-dir Data/Synced_Data --epochs 100 --window 100 --k-folds 5 --dropout 0.2 --stride 10 --rot-weight 0.2 --kernel-size 5 --channels 32,32,32,32
 
 Expects one or more synced_*.csv files in --data-dir (as produced by
 sync_core.py / sync_merge_gui.py from earlier).
@@ -54,8 +54,8 @@ import torch
 from scipy.spatial.transform import Rotation as Rot
 from torch.utils.data import DataLoader, Dataset
 
-from Models.TCN.model import PoseTCN, compute_receptive_field, pose_loss
-from Models.TCN.windowing import build_windows, compute_norm_stats, load_sessions, split_sessions
+from model import PoseTCN, compute_receptive_field, pose_loss
+from windowing import build_windows, compute_norm_stats, load_sessions, split_sessions, kfold_split_sessions
 
 
 # --------------------------------------------------------------------------
@@ -63,20 +63,59 @@ from Models.TCN.windowing import build_windows, compute_norm_stats, load_session
 # --------------------------------------------------------------------------
 
 class WindowDataset(Dataset):
-    def __init__(self, X, dpos, qrel, mean, std):
+    def __init__(self, X, dpos, qrel, mean, std, dpos_mean, dpos_std, is_train=False,
+                 accel_jitter=0.02, gyro_jitter=0.05,
+                 accel_bias_std=0.01, gyro_bias_std=0.02):
+        
         self.X = X
         self.dpos = dpos.astype(np.float32)
         self.qrel = qrel.astype(np.float32)
         self.mean = mean
         self.std = std
+        self.is_train = is_train
+
+        # Target position scaling stats
+        self.dpos_mean = dpos_mean
+        self.dpos_std = dpos_std
+
+        # Pre-normalize target position deltas
+        self.dpos_norm = (self.dpos - self.dpos_mean) / self.dpos_std
+
+        # Physical noise scales
+        self.accel_jitter = accel_jitter      # m/s^2 (per timestep)
+        self.gyro_jitter = gyro_jitter        # rad/s (per timestep)
+        self.accel_bias_std = accel_bias_std  # m/s^2 (constant per window)
+        self.gyro_bias_std = gyro_bias_std    # rad/s (constant per window)
 
     def __len__(self):
         return len(self.X)
 
     def __getitem__(self, idx):
-        x = (self.X[idx] - self.mean) / self.std          # (window, C)
-        x = torch.from_numpy(x.astype(np.float32)).transpose(0, 1)  # (C, window)
-        return x, torch.from_numpy(self.dpos[idx]), torch.from_numpy(self.qrel[idx])
+        # 1. Extract a raw unnormalized window copy: shape (window_len, C)
+        x = self.X[idx].copy()
+        window_len = x.shape[0]
+
+        # 2. Apply augmentation ONLY during training
+        if self.is_train:
+            # --- ACCELEROMETER (Channels 0, 1, 2) ---
+            a_jitter = np.random.normal(0, self.accel_jitter, size=(window_len, 3))
+            a_bias = np.random.normal(0, self.accel_bias_std, size=(1, 3))
+            x[:, 0:3] += (a_jitter + a_bias)
+
+            # --- GYROSCOPE (Channels 3, 4, 5) ---
+            g_jitter = np.random.normal(0, self.gyro_jitter, size=(window_len, 3))
+            g_bias = np.random.normal(0, self.gyro_bias_std, size=(1, 3))
+            x[:, 3:6] += (g_jitter + g_bias)
+
+        # 3. Apply input feature normalization AFTER adding noise
+        x = (x - self.mean) / self.std
+
+        # 4. Convert to PyTorch tensors (return normalized dpos)
+        x_tensor = torch.from_numpy(x.astype(np.float32)).transpose(0, 1)
+        dpos_tensor = torch.from_numpy(self.dpos_norm[idx])
+        qrel_tensor = torch.from_numpy(self.qrel[idx])
+
+        return x_tensor, dpos_tensor, qrel_tensor
 
 
 # --------------------------------------------------------------------------
@@ -108,11 +147,101 @@ def run_epoch(model, loader, device, rot_weight, optimizer=None):
     return total / n, pos_total / n, rot_total / n
 
 
+def build_all(sess_list, window, stride):
+    Xs, dps, qrs = [], [], []
+    for s in sess_list:
+        X, dpos, qrel, _ = build_windows(s, window=window, stride=stride)
+        if len(X):
+            Xs.append(X)
+            dps.append(dpos)
+            qrs.append(qrel)
+    if not Xs:
+        return (np.empty((0, window, sess_list[0].feat.shape[1]), dtype=np.float32),
+                np.empty((0, 3)), np.empty((0, 4)))
+    return np.concatenate(Xs), np.concatenate(dps), np.concatenate(qrs)
+
+
+def train_single_fold(fold_num, train_sessions, val_sessions, args, device):
+    print(f"\n========== Fold {fold_num} ==========")
+    print(f"  Train sessions: {[os.path.basename(s.path) for s in train_sessions]}")
+    print(f"  Val sessions:   {[os.path.basename(s.path) for s in val_sessions]}")
+
+    # Build windows independently for train/val
+    X_train, dpos_train, qrel_train = build_all(train_sessions, args.window, args.stride)
+    X_val, dpos_val, qrel_val = build_all(val_sessions, args.window, args.stride)
+
+    if len(X_train) == 0 or len(X_val) == 0:
+        raise RuntimeError(f"Fold {fold_num} has empty training or validation windows. Lower --window/--stride.")
+
+    # Input feature normalization stats (computed ONLY on training set)
+    mean, std = compute_norm_stats([X_train])
+
+    # Position target normalization stats (computed ONLY on training set)
+    dpos_mean = dpos_train.mean(axis=0, keepdims=True).astype(np.float32)
+    dpos_std = dpos_train.std(axis=0, keepdims=True).astype(np.float32)
+    dpos_std[dpos_std < 1e-8] = 1.0
+
+    # Data loaders
+    train_ds = WindowDataset(X_train, dpos_train, qrel_train, mean, std, dpos_mean, dpos_std, is_train=True)
+    val_ds = WindowDataset(X_val, dpos_val, qrel_val, mean, std, dpos_mean, dpos_std, is_train=False)
+    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True)
+    val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
+
+    channels = [int(c) for c in args.channels.split(",")]
+    
+    # Instantiate fresh model for each fold
+    model = PoseTCN(
+        num_inputs=X_train.shape[-1],
+        num_channels=channels,
+        kernel_size=args.kernel_size,
+        dropout=args.dropout
+    ).to(device)
+
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=8)
+
+    best_val_loss = float("inf")
+    fold_dir = os.path.join(args.out_dir, f"fold_{fold_num}") if args.k_folds > 1 else args.out_dir
+    os.makedirs(fold_dir, exist_ok=True)
+    best_path = os.path.join(fold_dir, "best_model.pt")
+
+    for epoch in range(1, args.epochs + 1):
+        tr_loss, tr_pos, tr_rot = run_epoch(model, train_loader, device, args.rot_weight, optimizer=optimizer)
+        va_loss, va_pos, va_rot = run_epoch(model, val_loader, device, args.rot_weight, optimizer=None)
+
+        scheduler.step(va_loss)
+
+        if va_loss < best_val_loss:
+            best_val_loss = va_loss
+            torch.save({
+                "model_state": model.state_dict(),
+                "config": {
+                    "num_inputs": X_train.shape[-1], "channels": channels,
+                    "kernel_size": args.kernel_size, "dropout": args.dropout,
+                    "window": args.window, "feature_names": train_sessions[0].feature_names,
+                },
+                "norm_mean": mean, "norm_std": std,
+                "dpos_mean": dpos_mean, "dpos_std": dpos_std,  # Save target stats for inference
+            }, best_path)
+
+        if epoch == 1 or epoch % max(1, args.epochs // 10) == 0 or epoch == args.epochs:
+            print(f"Epoch {epoch:3d}/{args.epochs} | Train Loss: {tr_loss:.5f} | Val Loss: {va_loss:.5f} (pos {va_pos:.5f}, rot {va_rot:.5f})")
+
+    # Evaluate trajectory on first validation session of this fold
+    eval_session = val_sessions[0]
+    traj_path = os.path.join(fold_dir, "trajectory_eval.png")
+    
+    # Pass dpos_mean and dpos_std so trajectory reconstruction can un-scale predictions
+    rmse = reconstruct_and_plot(model, eval_session, args.window, mean, std, dpos_mean, dpos_std, device, traj_path)
+
+    return best_val_loss, rmse
+
+
 # --------------------------------------------------------------------------
 # trajectory reconstruction + evaluation plot
 # --------------------------------------------------------------------------
 
-def reconstruct_and_plot(model, session, window, mean, std, device, out_png, log=print):
+def reconstruct_and_plot(model, session, window, mean, std, dpos_mean, dpos_std, device, out_png, log=print):
     """Roll the model over one session using NON-overlapping windows
     (stride=window), chaining predicted deltas from the session's TRUE
     starting pose, and plot the reconstructed trajectory against GT."""
@@ -121,24 +250,32 @@ def reconstruct_and_plot(model, session, window, mean, std, device, out_png, log
         log(f"  (session too short for one full window at window={window} -- skipping trajectory plot)")
         return None
 
+    # 1. Normalize input features using training set stats
     Xn = (X - mean) / std
     xb = torch.from_numpy(Xn.astype(np.float32)).transpose(1, 2).to(device)  # (M, C, window)
 
     model.eval()
     with torch.no_grad():
-        dpos_pred, qrel_pred = model(xb)
-    dpos_pred = dpos_pred.cpu().numpy().astype(np.float64)
+        dpos_pred_norm, qrel_pred = model(xb)
+        
+    dpos_pred_norm = dpos_pred_norm.cpu().numpy().astype(np.float64)
     qrel_pred = qrel_pred.cpu().numpy().astype(np.float64)
 
+    # 2. UN-SCALE POSITION PREDICTIONS BACK TO METERS
+    dpos_pred = (dpos_pred_norm * dpos_std) + dpos_mean
+
+    # 3. Chain position and rotation deltas from initial ground truth pose
     p = session.gt_pos[starts[0]].copy()
     q = session.gt_rot[starts[0]]
     pred_pos = [p.copy()]
     checkpoint_rows = [starts[0]]
+    
     for k in range(len(starts)):
         p = p + q.apply(dpos_pred[k])
         q = q * Rot.from_quat(qrel_pred[k][[1, 2, 3, 0]])  # wxyz -> xyzw for scipy
         pred_pos.append(p.copy())
         checkpoint_rows.append(starts[k] + window - 1)
+        
     pred_pos = np.array(pred_pos)
     gt_pos = session.gt_pos[checkpoint_rows]
 
@@ -147,7 +284,7 @@ def reconstruct_and_plot(model, session, window, mean, std, device, out_png, log
     log(f"  trajectory RMSE (model, chained) = {rmse:.4f} m over {len(checkpoint_rows)} checkpoints, "
         f"final-point error = {final_err:.4f} m")
 
-    # naive double-integration baseline over the SAME session, for comparison
+    # Naive double-integration baseline over the SAME session, for comparison
     dbl_int_pos = double_integrate_baseline(session)
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
@@ -216,6 +353,7 @@ def main():
     ap.add_argument("--kernel-size", type=int, default=3)
     ap.add_argument("--dropout", type=float, default=0.2)
     ap.add_argument("--rot-weight", type=float, default=1.0, help="weight on the rotation loss term")
+    ap.add_argument("--k-folds", type=int, default=1, help="Number of folds (set >1 to enable session K-Fold CV)")
     ap.add_argument("--val-fraction", type=float, default=0.2)
     ap.add_argument("--no-mag", action="store_true", help="exclude magnetometer from input features")
     ap.add_argument("--no-quat", action="store_true", help="exclude onboard IMU quaternion from input features")
@@ -244,119 +382,31 @@ def main():
     print(f"  found {len(sessions)} session(s): {[os.path.basename(s.path) for s in sessions]}")
     print(f"  input features ({len(sessions[0].feature_names)}): {sessions[0].feature_names}")
 
-    train_sessions, val_sessions = split_sessions(sessions, val_fraction=args.val_fraction, seed=args.seed)
-    print(f"  train sessions: {[os.path.basename(s.path) for s in train_sessions]}")
-    print(f"  val sessions:   {[os.path.basename(s.path) for s in val_sessions]}")
+    # --------------------------------------------------------------------------
+    # K-Fold Execution or Single Split Execution
+    # --------------------------------------------------------------------------
+    if args.k_folds > 1:
+        val_losses, rmses = [], []
+        print(f"\nStarting {args.k_folds}-fold session-level cross-validation...")
+        
+        for fold_num, train_sess, val_sess in kfold_split_sessions(sessions, k_folds=args.k_folds, seed=args.seed):
+            best_val_loss, rmse = train_single_fold(fold_num, train_sess, val_sess, args, device)
+            val_losses.append(best_val_loss)
+            if rmse is not None:
+                rmses.append(rmse)
 
-    def build_all(sess_list):
-        Xs, dps, qrs = [], [], []
-        for s in sess_list:
-            X, dpos, qrel, _ = build_windows(s, window=args.window, stride=args.stride)
-            if len(X):
-                Xs.append(X); dps.append(dpos); qrs.append(qrel)
-        if not Xs:
-            return (np.empty((0, args.window, sessions[0].feat.shape[1]), dtype=np.float32),
-                    np.empty((0, 3)), np.empty((0, 4)))
-        return np.concatenate(Xs), np.concatenate(dps), np.concatenate(qrs)
-
-    X_train, dpos_train, qrel_train = build_all(train_sessions)
-    X_val, dpos_val, qrel_val = build_all(val_sessions)
-    print(f"  training windows: {len(X_train)}, validation windows: {len(X_val)}")
-
-    if len(X_train) == 0:
-        raise RuntimeError(
-            f"No training windows produced (window={args.window} may be larger than the "
-            f"available training data). Use more data, or lower --window / --stride."
-        )
-
-    mean, std = compute_norm_stats([X_train])
-
-    train_ds = WindowDataset(X_train, dpos_train, qrel_train, mean, std)
-    train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
-
-    val_loader = None
-    if len(X_val) > 0:
-        val_ds = WindowDataset(X_val, dpos_val, qrel_val, mean, std)
-        val_loader = DataLoader(val_ds, batch_size=args.batch_size, shuffle=False)
+        print("\n================ Cross Validation Summary ================")
+        print(f"Mean Val Loss:        {np.mean(val_losses):.5f} +/- {np.std(val_losses):.5f}")
+        if rmses:
+            print(f"Mean Trajectory RMSE: {np.mean(rmses):.4f} +/- {np.std(rmses):.4f} m")
+        print("==========================================================")
+        
     else:
-        print("  NOTE: zero validation windows at this window size -- training will proceed "
-              "without validation. This is expected with very little data; get more sessions "
-              "or lower --window before trusting results.")
+        print("\nRunning single train/val split...")
+        train_sess, val_sess = split_sessions(sessions, val_fraction=args.val_fraction, seed=args.seed)
+        train_single_fold(1, train_sess, val_sess, args, device)
 
-    model = PoseTCN(num_inputs=X_train.shape[-1], num_channels=channels,
-                     kernel_size=args.kernel_size, dropout=args.dropout).to(device)
-    n_params = sum(p.numel() for p in model.parameters())
-    print(f"Model parameters: {n_params:,}")
-
-    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
-
-    history = {"train_loss": [], "val_loss": []}
-    best_val = float("inf")
-    best_path = os.path.join(args.out_dir, "best_model.pt")
-
-    for epoch in range(1, args.epochs + 1):
-        tr_loss, tr_pos, tr_rot = run_epoch(model, train_loader, device, args.rot_weight, optimizer=optimizer)
-        history["train_loss"].append(tr_loss)
-
-        if val_loader is not None:
-            va_loss, va_pos, va_rot = run_epoch(model, val_loader, device, args.rot_weight, optimizer=None)
-            history["val_loss"].append(va_loss)
-            msg = (f"epoch {epoch:4d}/{args.epochs}  train_loss={tr_loss:.5f} "
-                   f"(pos={tr_pos:.5f} rot={tr_rot:.5f})  "
-                   f"val_loss={va_loss:.5f} (pos={va_pos:.5f} rot={va_rot:.5f})")
-            if va_loss < best_val:
-                best_val = va_loss
-                torch.save({
-                    "model_state": model.state_dict(),
-                    "config": {
-                        "num_inputs": X_train.shape[-1], "channels": channels,
-                        "kernel_size": args.kernel_size, "dropout": args.dropout,
-                        "window": args.window, "feature_names": sessions[0].feature_names,
-                        "use_mag": not args.no_mag, "use_quat": not args.no_quat,
-                    },
-                    "norm_mean": mean, "norm_std": std,
-                }, best_path)
-                msg += "  * saved best"
-        else:
-            history["val_loss"].append(None)
-            msg = f"epoch {epoch:4d}/{args.epochs}  train_loss={tr_loss:.5f} (pos={tr_pos:.5f} rot={tr_rot:.5f})"
-
-        if epoch == 1 or epoch % max(1, args.epochs // 20) == 0 or epoch == args.epochs:
-            print(msg)
-
-    # if we never had validation data, save the final model instead of "best"
-    if val_loader is None:
-        torch.save({
-            "model_state": model.state_dict(),
-            "config": {
-                "num_inputs": X_train.shape[-1], "channels": channels,
-                "kernel_size": args.kernel_size, "dropout": args.dropout,
-                "window": args.window, "feature_names": sessions[0].feature_names,
-                "use_mag": not args.no_mag, "use_quat": not args.no_quat,
-            },
-            "norm_mean": mean, "norm_std": std,
-        }, best_path)
-    print(f"Saved checkpoint: {best_path}")
-
-    # training curve
-    fig, ax = plt.subplots(figsize=(7, 4))
-    ax.plot(history["train_loss"], label="train")
-    if val_loader is not None:
-        ax.plot(history["val_loss"], label="val")
-    ax.set_xlabel("epoch"); ax.set_ylabel("loss"); ax.legend()
-    ax.set_title("Training curve")
-    fig.tight_layout()
-    curve_path = os.path.join(args.out_dir, "training_curve.png")
-    fig.savefig(curve_path, dpi=130)
-    plt.close(fig)
-    print(f"Wrote {curve_path}")
-
-    # trajectory reconstruction on a held-out session, for a real check against GT
-    eval_session = val_sessions[0] if len(val_sessions) else train_sessions[0]
-    traj_path = os.path.join(args.out_dir, "trajectory_eval.png")
-    print(f"Reconstructing trajectory on {os.path.basename(eval_session.path)} ...")
-    reconstruct_and_plot(model, eval_session, args.window, mean, std, device, traj_path)
-
+    # Save run configuration
     with open(os.path.join(args.out_dir, "run_config.json"), "w") as f:
         json.dump(vars(args), f, indent=2)
 
