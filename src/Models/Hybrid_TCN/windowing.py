@@ -28,6 +28,7 @@ import re
 import numpy as np
 import pandas as pd
 from scipy.spatial.transform import Rotation as Rot
+from scipy import signal
 
 FEATURE_GROUPS = {
     "accel": ["imu_accel_x", "imu_accel_y", "imu_accel_z"],
@@ -105,6 +106,7 @@ class Session:
             
             # Convert to scipy Rotation (xyzw order)
             rots = Rot.from_quat(quat_wxyz[:, [1, 2, 3, 0]])
+            self.imu_rot = rots
             
             # World gravity vector [0, 0, 1] rotated into body frame
             # g_body = R^-1 * g_world
@@ -123,6 +125,8 @@ class Session:
             lin_accel = accel - g_body * G_MPS2
             feats.append(lin_accel.astype(np.float32))
             names += ["lin_accel_x", "lin_accel_y", "lin_accel_z"]
+        else:
+            self.imu_rot = None
 
         self.path = path
         self.feat = np.concatenate(feats, axis=1).astype(np.float32)  # (N, C)
@@ -131,6 +135,12 @@ class Session:
         self.gt_pos = df[["gt_pos_x", "gt_pos_y", "gt_pos_z"]].to_numpy().astype(np.float64)
         gt_quat_wxyz = df[["gt_quat_w", "gt_quat_x", "gt_quat_y", "gt_quat_z"]].to_numpy()
         self.gt_rot = Rot.from_quat(gt_quat_wxyz[:, [1, 2, 3, 0]])  # scipy wants xyzw
+        # self.imu_rot: the onboard AHRS's own rotation estimate (e.g.
+        # BNO055), as opposed to r_cum (our pure-gyro integration) or
+        # gt_rot (ground truth). apply()/inv() convention matches gt_rot:
+        # imu_rot.apply(v_body) == v in the onboard-AHRS-defined world
+        # frame. Used by zupt_double_integration(). Set above; None if
+        # use_quat=False or the file lacks quaternion columns.
 
         if np.isnan(self.feat).any():
             raise ValueError(f"{path}: NaNs in feature columns -- check the synced file")
@@ -277,6 +287,7 @@ class SessionView:
         self.feature_names = parent.feature_names
         self.r_cum = parent.r_cum[lo:hi]
         self.lin_accel_session = parent.lin_accel_session[lo:hi] if parent.lin_accel_session is not None else None
+        self.imu_rot = parent.imu_rot[lo:hi] if parent.imu_rot is not None else None
 
     def __len__(self):
         return len(self.t)
@@ -461,6 +472,131 @@ def naive_integration_chained_rmse(session, window):
         return None
     pred_pos, gt_pos, _ = result
     return float(np.sqrt(np.mean(np.sum((pred_pos - gt_pos) ** 2, axis=1))))
+
+
+def zupt_double_integration(session, hp_cutoff_hz=0.1, hp_order=1,
+                             stationary_accel_thresh=0.02, stationary_gyro_thresh_deg=3.0,
+                             zupt_window=10, gravity=9.81, max_duration_s=60.0):
+    """Re-implementation of a ZUPT (zero-velocity update) + high-pass
+    -filtered double integration algorithm, adapted from a more advanced
+    estimator than naive_integration_*: rotate accel to a world-ish frame
+    using the onboard AHRS quaternion (imu_rot), remove gravity, zero-phase
+    high-pass filter to strip slow drift, integrate to velocity while
+    resetting to zero whenever accel+gyro both stay below threshold for
+    zupt_window consecutive samples (the "it's not moving" detector), high
+    -pass filter velocity too, then integrate to position. Defaults are the
+    algorithm's real tuned constants (HP_FILTER_CUTOFF=0.1, HP_FILTER_ORDER=1,
+    STATIONARY_ACCEL_THRESHOLD=0.02, STATIONARY_GYRO_THRESHOLD=3.0,
+    ZUPT_WINDOW=10, GRAVITY=9.81), not guesses.
+
+    max_duration_s=60 mirrors MAX_RECORD_DURATION: the original algorithm
+    reinitializes vel=np.zeros(...)/pos=np.zeros(...) at the top of every
+    call, and the real system never hands it more than 60s at once. So a
+    92s session here is processed as two independent buffers (60s + 32s),
+    each with its own fresh HP-filter/ZUPT/integration state, stitched
+    together by carrying the ESTIMATED (not true) ending position of one
+    buffer forward as the next buffer's starting point -- since that's
+    what would actually happen in the field, with no GT to re-anchor to
+    between recordings. Rotation is treated differently: the physical AHRS
+    chip runs continuously regardless of how the host batches data for
+    processing, so the frame alignment to GT happens ONCE at the true
+    session start, not re-done per buffer. Pass max_duration_s=None to
+    process the whole session as one unbroken buffer instead (e.g. to see
+    how much the 60s cap itself costs).
+
+    CAVEAT: zero-phase filtering (filtfilt) is non-causal -- fine for this
+    offline comparison (matches how the original processes a completed
+    buffer), not directly usable in a real-time streaming loop without a
+    causal filter.
+
+    Returns (pos, vel, stationary_mask) all length-N arrays aligned to the
+    session, or None if imu_rot is unavailable (use_quat=False) or the
+    session is too short to filter.
+    """
+    if session.imu_rot is None:
+        return None
+    n = len(session)
+    min_len = max(20, zupt_window + 1)
+    if n <= min_len:
+        return None
+    dt = float(np.median(np.diff(session.t)))
+
+    idx = lambda *names: [session.feature_names.index(x) for x in names]
+    accel_body = session.feat[:, idx("accel_x", "accel_y", "accel_z")].astype(np.float64)  # m/s^2, bias-corrected
+    gyro = session.feat[:, idx("gyro_x", "gyro_y", "gyro_z")].astype(np.float64)  # rad/s, bias-corrected
+
+    # Rotation alignment: once, at the true session start -- the physical
+    # AHRS doesn't reset just because our (or the real system's) recording
+    # buffer does. See docstring.
+    r_align = session.gt_rot[0] * session.imu_rot[0].inv()
+    aligned_rot = r_align * session.imu_rot
+    acc_earth_full = aligned_rot.apply(accel_body)
+    acc_earth_full[:, 2] -= gravity
+
+    chunk_len = int(round(max_duration_s / dt)) if max_duration_s else n
+
+    pos = np.zeros((n, 3))
+    vel = np.zeros((n, 3))
+    stationary = np.zeros(n, dtype=bool)
+    cursor_pos = session.gt_pos[0].copy()  # only ever the TRUE position for the very first buffer
+
+    lo = 0
+    while lo < n:
+        hi = min(lo + chunk_len, n)
+        m = hi - lo
+        if m <= min_len:
+            # trailing remainder too short to filter/integrate meaningfully
+            pos[lo:hi] = cursor_pos
+            break
+
+        acc_chunk = acc_earth_full[lo:hi].copy()
+        gyro_chunk = gyro[lo:hi]
+
+        try:
+            sos = signal.butter(hp_order, hp_cutoff_hz / (0.5 / dt), 'highpass', output='sos')
+            acc_chunk = signal.sosfiltfilt(sos, acc_chunk, axis=0)
+            has_filter = True
+        except ValueError:
+            has_filter = False  # buffer too short relative to filter order/cutoff
+
+        acc_mag = np.linalg.norm(acc_chunk, axis=1)
+        gyro_mag = np.linalg.norm(gyro_chunk, axis=1)
+        stat_chunk = (acc_mag < stationary_accel_thresh * gravity) & (gyro_mag < np.radians(stationary_gyro_thresh_deg))
+
+        vel_chunk = np.zeros((m, 3))
+        for i in range(1, m):
+            vel_chunk[i] = vel_chunk[i - 1] + acc_chunk[i] * dt
+            if i >= zupt_window and np.all(stat_chunk[i - zupt_window:i + 1]):
+                vel_chunk[i] = 0.0
+        if has_filter:
+            vel_chunk = signal.sosfiltfilt(sos, vel_chunk, axis=0)
+
+        pos_chunk = np.zeros((m, 3))
+        for i in range(1, m):
+            pos_chunk[i] = pos_chunk[i - 1] + vel_chunk[i] * dt
+        pos_chunk = pos_chunk + cursor_pos  # carry forward the algorithm's OWN estimate, not GT
+
+        pos[lo:hi] = pos_chunk
+        vel[lo:hi] = vel_chunk
+        stationary[lo:hi] = stat_chunk
+        cursor_pos = pos_chunk[-1].copy()
+        lo = hi
+
+    return pos, vel, stationary
+
+
+def zupt_chained_rmse(session, checkpoint_stride=100, max_duration_s=60.0):
+    """RMSE of zupt_double_integration()'s trajectory against GT, sampled
+    at every checkpoint_stride-th sample (so it's comparable to the model's
+    and naive integration's chained RMSE, which both report error at
+    window-spaced checkpoints rather than every single sample). Returns
+    None if zupt_double_integration() can't run on this session."""
+    result = zupt_double_integration(session, max_duration_s=max_duration_s)
+    if result is None:
+        return None
+    pos, _, _ = result
+    checkpoint_rows = np.arange(0, len(session), checkpoint_stride)
+    return float(np.sqrt(np.mean(np.sum((pos[checkpoint_rows] - session.gt_pos[checkpoint_rows]) ** 2, axis=1))))
 
 
 def naive_integration_baseline_report(session, window, stride):

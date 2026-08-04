@@ -36,7 +36,7 @@ predict local motion, integrate to get global position.
 
 USAGE
 -----
-    python3 src/Models/TCN/train_tcn.py --data-dir Data/Synced_Data --epochs 100 --window 100 --k-folds 5 --dropout 0.2 --stride 10 --rot-weight 0.2 --kernel-size 5 --channels 32,32,32,32
+    python3 src/Models/TCN/train_tcn.py --data-dir Data/Synced_Data --epochs 100 --window 100 --k-folds 5 --dropout 0.2 --stride 25 --rot-weight 0.2 --kernel-size 5 --channels 32,32,32,32
 
 Expects one or more synced_*.csv files in --data-dir (as produced by
 sync_core.py / sync_merge_gui.py from earlier).
@@ -160,6 +160,73 @@ def build_all(sess_list, window, stride):
                 np.empty((0, 3)), np.empty((0, 4)))
     return np.concatenate(Xs), np.concatenate(dps), np.concatenate(qrs)
 
+def compute_model_metrics(session, window, pred_pos, gt_pos, dpos_pred, dpos_true, out_png=None):
+    """
+    Computes trajectory and per-window error metrics for the model alone.
+    
+    Args:
+        session: Synced Session object containing time `session.t`
+        window (int): Window size in samples
+        pred_pos (np.ndarray): Predicted positions, shape (N+1, 3)
+        gt_pos (np.ndarray): Ground truth positions, shape (N+1, 3)
+        dpos_pred (np.ndarray): Model predicted position deltas, shape (N, 3)
+        dpos_true (np.ndarray): True position deltas, shape (N, 3)
+        out_png (str, optional): Path to save the error propagation plot
+    """
+    # 1. Estimate sampling time delta (dt)
+    dt = float(np.median(np.diff(session.t)))
+
+    def _rmse_mae(errs):
+        errs = np.asarray(errs)
+        return float(np.sqrt(np.mean(errs ** 2))), float(np.mean(errs))
+
+    # 2. Compute Euclidean distances for trajectory and window deltas
+    traj_errs = np.linalg.norm(pred_pos - gt_pos, axis=1)        # Position error at checkpoints
+    window_errs = np.linalg.norm(dpos_pred - dpos_true, axis=1)   # Local window step error
+
+    # 3. Time elapsed for each checkpoint
+    elapsed_t = np.arange(len(traj_errs)) * window * dt
+
+    # 4. Calculate RMSE, MAE, and Linear Drift Rate
+    traj_rmse, traj_mae = _rmse_mae(traj_errs)
+    window_rmse, window_mae = _rmse_mae(window_errs)
+    drift_rate = float(np.polyfit(elapsed_t, traj_errs, 1)[0]) if len(elapsed_t) >= 2 else 0.0
+
+    # 5. Print formatted summary
+    print("\n  ================ TCN Model Performance ================")
+    print(f"  {'Metric':<20} | {'Value':>10}")
+    print(f"  {'-'*35}")
+    print(f"  {'Traj RMSE (m)':<20} | {traj_rmse:10.4f}")
+    print(f"  {'Traj MAE (m)':<20} | {traj_mae:10.4f}")
+    print(f"  {'Window RMSE (m)':<20} | {window_rmse:10.4f}")
+    print(f"  {'Window MAE (m)':<20} | {window_mae:10.4f}")
+    print(f"  {'Drift Rate (m/s)':<20} | {drift_rate:10.4f}")
+    print(f"  =======================================================\n")
+
+    # 6. Optional error over time plot
+    if out_png is not None:
+        fig, ax = plt.subplots(figsize=(8, 4.5))
+        ax.plot(elapsed_t, traj_errs, "o-", label="Model Trajectory Error", color="tab:blue", alpha=0.85)
+        ax.set_xlabel("Elapsed Time (s)")
+        ax.set_ylabel("Position Error (m)")
+        ax.set_title("Model Error Propagation Over Time")
+        ax.grid(True, linestyle="--", alpha=0.5)
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(out_png, dpi=130)
+        plt.close(fig)
+        print(f"  Saved error plot to: {out_png}")
+
+    return {
+        "traj_rmse": traj_rmse,
+        "traj_mae": traj_mae,
+        "window_rmse": window_rmse,
+        "window_mae": window_mae,
+        "drift_rate_m_per_s": drift_rate,
+        "traj_errs": traj_errs,
+        "window_errs": window_errs,
+        "elapsed_t": elapsed_t
+    }
 
 def train_single_fold(fold_num, train_sessions, val_sessions, args, device):
     print(f"\n========== Fold {fold_num} ==========")
@@ -242,9 +309,7 @@ def train_single_fold(fold_num, train_sessions, val_sessions, args, device):
 # --------------------------------------------------------------------------
 
 def reconstruct_and_plot(model, session, window, mean, std, dpos_mean, dpos_std, device, out_png, log=print):
-    """Roll the model over one session using NON-overlapping windows
-    (stride=window), chaining predicted deltas from the session's TRUE
-    starting pose, and plot the reconstructed trajectory against GT."""
+    """Roll the model over one session, chain deltas, compute metrics, and plot."""
     X, dpos_true, qrel_true, starts = build_windows(session, window=window, stride=window)
     if len(X) == 0:
         log(f"  (session too short for one full window at window={window} -- skipping trajectory plot)")
@@ -252,7 +317,7 @@ def reconstruct_and_plot(model, session, window, mean, std, dpos_mean, dpos_std,
 
     # 1. Normalize input features using training set stats
     Xn = (X - mean) / std
-    xb = torch.from_numpy(Xn.astype(np.float32)).transpose(1, 2).to(device)  # (M, C, window)
+    xb = torch.from_numpy(Xn.astype(np.float32)).transpose(1, 2).to(device)
 
     model.eval()
     with torch.no_grad():
@@ -261,7 +326,7 @@ def reconstruct_and_plot(model, session, window, mean, std, dpos_mean, dpos_std,
     dpos_pred_norm = dpos_pred_norm.cpu().numpy().astype(np.float64)
     qrel_pred = qrel_pred.cpu().numpy().astype(np.float64)
 
-    # 2. UN-SCALE POSITION PREDICTIONS BACK TO METERS
+    # 2. Un-scale position predictions back to meters
     dpos_pred = (dpos_pred_norm * dpos_std) + dpos_mean
 
     # 3. Chain position and rotation deltas from initial ground truth pose
@@ -272,26 +337,30 @@ def reconstruct_and_plot(model, session, window, mean, std, dpos_mean, dpos_std,
     
     for k in range(len(starts)):
         p = p + q.apply(dpos_pred[k])
-        q = q * Rot.from_quat(qrel_pred[k][[1, 2, 3, 0]])  # wxyz -> xyzw for scipy
+        q = q * Rot.from_quat(qrel_pred[k][[1, 2, 3, 0]])  # wxyz -> xyzw
         pred_pos.append(p.copy())
         checkpoint_rows.append(starts[k] + window - 1)
         
     pred_pos = np.array(pred_pos)
     gt_pos = session.gt_pos[checkpoint_rows]
 
-    rmse = float(np.sqrt(np.mean(np.sum((pred_pos - gt_pos) ** 2, axis=1))))
-    final_err = float(np.linalg.norm(pred_pos[-1] - gt_pos[-1]))
-    log(f"  trajectory RMSE (model, chained) = {rmse:.4f} m over {len(checkpoint_rows)} checkpoints, "
-        f"final-point error = {final_err:.4f} m")
+    # --- Compute model error metrics ---
+    err_plot_path = out_png.replace(".png", "_error_propagation.png")
+    metrics = compute_model_metrics(
+        session=session,
+        window=window,
+        pred_pos=pred_pos,
+        gt_pos=gt_pos,
+        dpos_pred=dpos_pred,
+        dpos_true=dpos_true,
+        out_png=err_plot_path
+    )
 
-    # Naive double-integration baseline over the SAME session, for comparison
-    dbl_int_pos = double_integrate_baseline(session)
-
+    # 4. Save top-down trajectory plot
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
     ax = axes[0]
     ax.plot(gt_pos[:, 0], gt_pos[:, 1], "o-", label="Ground truth", color="black")
-    ax.plot(pred_pos[:, 0], pred_pos[:, 1], "o-", label="TCN (chained)", alpha=0.8)
-    ax.plot(dbl_int_pos[:, 0], dbl_int_pos[:, 1], "-", label="Double integration", alpha=0.5)
+    ax.plot(pred_pos[:, 0], pred_pos[:, 1], "o-", label="TCN (chained)", color="tab:blue", alpha=0.8)
     ax.set_xlabel("X (m)"); ax.set_ylabel("Y (m)")
     ax.set_title("Top-down trajectory")
     ax.axis("equal")
@@ -299,17 +368,18 @@ def reconstruct_and_plot(model, session, window, mean, std, dpos_mean, dpos_std,
 
     ax = axes[1]
     ax.plot(gt_pos[:, 2], "o-", label="Ground truth", color="black")
-    ax.plot(pred_pos[:, 2], "o-", label="TCN (chained)", alpha=0.8)
+    ax.plot(pred_pos[:, 2], "o-", label="TCN (chained)", color="tab:blue", alpha=0.8)
     ax.set_xlabel("checkpoint #"); ax.set_ylabel("Z (m)")
     ax.set_title("Height over time")
     ax.legend()
 
-    fig.suptitle(f"{os.path.basename(session.path)} -- RMSE={rmse:.3f} m")
+    fig.suptitle(f"{os.path.basename(session.path)} -- RMSE={metrics['traj_rmse']:.3f} m")
     fig.tight_layout()
     fig.savefig(out_png, dpi=130)
     plt.close(fig)
-    log(f"  wrote {out_png}")
-    return rmse
+    log(f"  wrote trajectory plot to {out_png}")
+
+    return metrics["traj_rmse"]
 
 
 def double_integrate_baseline(session):

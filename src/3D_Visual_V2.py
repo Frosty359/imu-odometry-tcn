@@ -228,6 +228,12 @@ class TCNEstimator(PositionEstimator):
     Loaded lazily on first use. Dynamically detects whether the checkpoint
     was trained with the 2-head or 3-head PoseTCN architecture, applies target
     un-normalization (dpos_mean, dpos_std), and reconstructs local trajectory.
+
+    For 3-head checkpoints, the third output is a rotation CORRECTION
+    relative to a self-contained gyro-only baseline, not a raw rotation
+    (see HybridTCNEstimator's docstring) -- composed with that baseline
+    before use. 2-head checkpoints' second output already is the final
+    rotation, so it's used as-is, same as before.
     """
 
     def __init__(self, checkpoint_path=TCN_CHECKPOINT_PATH):
@@ -240,6 +246,7 @@ class TCNEstimator(PositionEstimator):
         self.dpos_std = None
         self.device = None
         self._torch = None
+        self.has_vel_head = None
 
     def _ensure_loaded(self):
         if self.model is not None:
@@ -268,6 +275,7 @@ class TCNEstimator(PositionEstimator):
 
         # Check if checkpoint was saved with a 3-head architecture (has vel_head)
         has_vel_head = any("vel_head" in key for key in state_dict.keys())
+        self.has_vel_head = has_vel_head
 
         try:
             if has_vel_head:
@@ -305,15 +313,18 @@ class TCNEstimator(PositionEstimator):
         self.device = device
 
         print(f"✓ TCN loaded from {self.checkpoint_path}")
-        print(f"  window={cfg['window']}, features={cfg['feature_names']}")
+        print(f"  window={cfg['window']}, features={cfg['feature_names']}, has_vel_head={has_vel_head}")
         return True
 
     def _build_features(self, data):
         """data: list of (accel, gyro, mag, quat, ts) tuples."""
         from scipy.spatial.transform import Rotation as Rot
 
-        accel = np.array([s[0] for s in data]) - accel_bias
-        gyro  = np.array([s[1] for s in data]) - gyro_bias
+        # Unit conversion: accel_bias/gyro_bias-corrected raw samples are in
+        # g and deg/s, but the model was trained on m/s^2 and rad/s
+        # (windowing.py converts at load time). Was missing here.
+        accel = (np.array([s[0] for s in data]) - accel_bias) * GRAVITY   # g -> m/s^2
+        gyro  = np.radians(np.array([s[1] for s in data]) - gyro_bias)    # deg/s -> rad/s
         mag   = np.array([s[2] for s in data]) - mag_bias
         quat  = np.array([s[3] for s in data])  # expected wxyz
 
@@ -335,7 +346,7 @@ class TCNEstimator(PositionEstimator):
                 g_body[:, 0], g_body[:, 1], g_body[:, 2]
             )
 
-            lin_accel = accel - g_body * 9.80665
+            lin_accel = accel - g_body * GRAVITY  # both now correctly in m/s^2
             channel_map["lin_accel_x"], channel_map["lin_accel_y"], channel_map["lin_accel_z"] = (
                 lin_accel[:, 0], lin_accel[:, 1], lin_accel[:, 2]
             )
@@ -347,7 +358,22 @@ class TCNEstimator(PositionEstimator):
         base_cols = [channel_map[name] for name in feature_names if not name.startswith("lin_accel_win0")]
         feat_base = np.stack(base_cols, axis=1).astype(np.float32)
 
-        return feat_base, quat
+        return feat_base, quat, gyro
+
+    @staticmethod
+    def _gyro_integrate(gyro, dt):
+        """Pure gyro integration from identity at row 0 -- only needed for
+        3-head checkpoints, whose third output is a rotation correction
+        relative to this baseline rather than a raw rotation."""
+        from scipy.spatial.transform import Rotation as Rot
+        n = len(gyro)
+        quats = np.empty((n, 4))
+        quats[0] = [0.0, 0.0, 0.0, 1.0]
+        cur = Rot.identity()
+        for i in range(1, n):
+            cur = cur * Rot.from_rotvec(gyro[i] * dt)
+            quats[i] = cur.as_quat()
+        return Rot.from_quat(quats)
 
     def estimate(self, recording_buffer):
         if not self._ensure_loaded():
@@ -367,7 +393,7 @@ class TCNEstimator(PositionEstimator):
         t = np.array([s[4] for s in data])
         t = t - t[0]
 
-        feat_base, quat_all = self._build_features(data)
+        feat_base, quat_all, gyro_all = self._build_features(data)
 
         N = len(feat_base)
         starts = np.arange(0, N - window, window)
@@ -395,16 +421,33 @@ class TCNEstimator(PositionEstimator):
 
         with torch.no_grad():
             out = self.model(xb)
-            if len(out) == 3:
-                dpos_pred_norm, _, qrel_pred = out
+            is_3head = len(out) == 3
+            if is_3head:
+                dpos_pred_norm, _, drot_pred = out
             else:
-                dpos_pred_norm, qrel_pred = out
+                dpos_pred_norm, drot_pred = out
 
         dpos_pred_norm = dpos_pred_norm.cpu().numpy().astype(np.float64)
-        qrel_pred = qrel_pred.cpu().numpy().astype(np.float64)
+        drot_pred = drot_pred.cpu().numpy().astype(np.float64)
 
         # Un-normalize predicted position deltas back to physical meters
         dpos_pred = (dpos_pred_norm * self.dpos_std) + self.dpos_mean
+
+        if is_3head:
+            # drot_pred is a CORRECTION relative to a self-contained
+            # gyro-only baseline (see model.py / train_tcn.py), not a raw
+            # rotation -- compose them, same as HybridTCNEstimator.
+            dt = float(np.median(np.diff(t))) if len(t) > 1 else DT
+            r_cum = self._gyro_integrate(gyro_all, dt)
+            qrel_pred = np.empty((len(starts), 4))
+            for k, s in enumerate(starts):
+                e = s + window - 1
+                baseline = r_cum[s].inv() * r_cum[e]
+                error = Rot.from_quat(drot_pred[k][[1, 2, 3, 0]])
+                qrel_pred[k] = (baseline * error).as_quat()[[3, 0, 1, 2]]
+        else:
+            # 2-head checkpoint: this output already IS the final rotation
+            qrel_pred = drot_pred
 
         quat0 = data[starts[0]][3]  # [w, x, y, z]
         p = np.zeros(3)
@@ -432,15 +475,22 @@ class TCNEstimator(PositionEstimator):
         t_clamped = np.clip(t, checkpoint_t.min(), checkpoint_t.max())
         quats = slerp(t_clamped).as_quat()[:, [3, 0, 1, 2]]  # xyzw -> wxyz
 
-        print(f"✓ TCN estimate: {len(checkpoint_t) - 1} window(s) chained over {N} samples")
+        print(f"✓ TCN estimate: {len(checkpoint_t) - 1} window(s) chained over {N} samples "
+              f"(rotation {'= gyro baseline + learned correction' if is_3head else '= raw model output'})")
         return traj, quats
 
 class HybridTCNEstimator(PositionEstimator):
-    """Position TCN estimator updated for PoseTCN backbone (without ZUPT).
-    
-    Reads model predictions for windowed position deltas, un-normalizes using
-    checkpoint target statistics (dpos_mean, dpos_std), and integrates
-    trajectory using onboard orientation.
+    """Position+rotation TCN estimator for the current PoseTCN (3-head:
+    dpos, vel, drot_error) backbone.
+
+    Un-normalizes dpos using checkpoint target statistics (dpos_mean,
+    dpos_std). Rotation is NOT read from the onboard quaternion directly --
+    drot_error is a CORRECTION relative to a self-contained gyro-only
+    integration (q_rel_baseline), exactly mirroring how train_tcn.py builds
+    targets and chains predictions (see chain_model_over_session there).
+    Composing baseline (*) correction is what actually uses the rot_head's
+    learned output; using the onboard quat directly, or using drot_error as
+    if it were a raw rotation, both silently throw that away.
     """
 
     def __init__(self, checkpoint_path=HYBRID_TCN_CHECKPOINT_PATH):
@@ -517,8 +567,15 @@ class HybridTCNEstimator(PositionEstimator):
     def _build_features(self, data):
         from scipy.spatial.transform import Rotation as Rot
 
-        accel = np.array([s[0] for s in data]) - accel_bias
-        gyro  = np.array([s[1] for s in data]) - gyro_bias
+        # Unit conversion: accel_bias/gyro_bias-corrected raw samples are in
+        # g and deg/s (confirmed against the synced training CSVs many
+        # turns ago), but the model was trained on m/s^2 and rad/s
+        # (windowing.py converts at load time). This conversion was
+        # missing here -- without it, every downstream feature (this
+        # channel_map, g_body, lin_accel, lin_accel_win0, and the gyro
+        # integration in estimate() below) is on the wrong scale, silently.
+        accel = (np.array([s[0] for s in data]) - accel_bias) * GRAVITY   # g -> m/s^2
+        gyro  = np.radians(np.array([s[1] for s in data]) - gyro_bias)    # deg/s -> rad/s
         mag   = np.array([s[2] for s in data]) - mag_bias
         quat  = np.array([s[3] for s in data])  # expected wxyz
 
@@ -540,8 +597,7 @@ class HybridTCNEstimator(PositionEstimator):
                 g_body[:, 0], g_body[:, 1], g_body[:, 2]
             )
 
-            # Subtract gravity contribution (assumes accel in m/s^2)
-            lin_accel = accel - g_body * 9.80665
+            lin_accel = accel - g_body * GRAVITY  # both now correctly in m/s^2
             channel_map["lin_accel_x"], channel_map["lin_accel_y"], channel_map["lin_accel_z"] = (
                 lin_accel[:, 0], lin_accel[:, 1], lin_accel[:, 2]
             )
@@ -553,7 +609,23 @@ class HybridTCNEstimator(PositionEstimator):
         base_cols = [channel_map[name] for name in feature_names if not name.startswith("lin_accel_win0")]
         feat_base = np.stack(base_cols, axis=1).astype(np.float32)
 
-        return feat_base, quat
+        return feat_base, quat, gyro
+
+    @staticmethod
+    def _gyro_integrate(gyro, dt):
+        """Pure gyro integration from identity at row 0 -- live counterpart
+        of windowing._gyro_integrate. This is what the model's rot_head
+        predicts a CORRECTION to (q_rel_baseline in training), not the raw
+        rotation -- see the class docstring."""
+        from scipy.spatial.transform import Rotation as Rot
+        n = len(gyro)
+        quats = np.empty((n, 4))
+        quats[0] = [0.0, 0.0, 0.0, 1.0]
+        cur = Rot.identity()
+        for i in range(1, n):
+            cur = cur * Rot.from_rotvec(gyro[i] * dt)
+            quats[i] = cur.as_quat()
+        return Rot.from_quat(quats)
 
     def estimate(self, recording_buffer):
         if not self._ensure_loaded():
@@ -568,12 +640,12 @@ class HybridTCNEstimator(PositionEstimator):
             data = recording_buffer.copy()
 
         torch = self._torch
-        from scipy.spatial.transform import Rotation as Rot
+        from scipy.spatial.transform import Rotation as Rot, Slerp
 
         t = np.array([s[4] for s in data])
         t = t - t[0]
 
-        feat_base, quat_all = self._build_features(data)
+        feat_base, quat_all, gyro_all = self._build_features(data)
 
         N = len(feat_base)
         starts = np.arange(0, N - window, window)
@@ -604,28 +676,56 @@ class HybridTCNEstimator(PositionEstimator):
             dpos_pred_norm, vel_pred_norm, drot_error_pred = self.model(xb)
 
         dpos_pred_norm = dpos_pred_norm.cpu().numpy().astype(np.float64)
+        drot_error_pred = drot_error_pred.cpu().numpy().astype(np.float64)
 
         # Un-normalize delta position using saved target scaling stats
         dpos_pred = (dpos_pred_norm * self.dpos_std) + self.dpos_mean
 
+        # Self-contained (no GT, no onboard-quat-yaw-dependence) rotation
+        # baseline built once over the whole buffer's gyro stream, exactly
+        # like windowing.build_windows() does per-session -- then composed
+        # with the model's predicted correction per window.
+        dt = float(np.median(np.diff(t))) if len(t) > 1 else DT
+        r_cum = self._gyro_integrate(gyro_all, dt)
+
+        qrel_pred = np.empty((len(starts), 4))
+        for k, s in enumerate(starts):
+            e = s + window - 1
+            baseline = r_cum[s].inv() * r_cum[e]
+            error = Rot.from_quat(drot_error_pred[k][[1, 2, 3, 0]])
+            qrel_pred[k] = (baseline * error).as_quat()[[3, 0, 1, 2]]  # xyzw -> wxyz
+
+        # Best available initial pose at inference time (no GT): the
+        # onboard AHRS quaternion at the first window's start.
+        quat0 = quat_all[starts[0]]
         p = np.zeros(3)
+        q = Rot.from_quat(quat0[[1, 2, 3, 0]])
+
         checkpoint_t = [t[starts[0]]]
         checkpoint_pos = [p.copy()]
+        checkpoint_quat = [quat0.copy()]
         for k in range(len(starts)):
-            q_frame = Rot.from_quat(quat_all[starts[k]][[1, 2, 3, 0]])  # onboard quat at window start
-            p = p + q_frame.apply(dpos_pred[k])
-            checkpoint_t.append(t[starts[k] + window - 1])
+            p = p + q.apply(dpos_pred[k])
+            q = q * Rot.from_quat(qrel_pred[k][[1, 2, 3, 0]])
+            end_idx = starts[k] + window - 1
+            checkpoint_t.append(t[end_idx])
             checkpoint_pos.append(p.copy())
+            checkpoint_quat.append(q.as_quat()[[3, 0, 1, 2]])  # xyzw -> wxyz
 
         checkpoint_t = np.array(checkpoint_t)
         checkpoint_pos = np.array(checkpoint_pos)
+        checkpoint_quat = np.array(checkpoint_quat)
 
-        # Interpolate position chain across all sample timestamps
+        # Interpolate position chain + SLERP the rotation chain across all
+        # sample timestamps, same convention as TCNEstimator
         traj = np.column_stack([np.interp(t, checkpoint_t, checkpoint_pos[:, i]) for i in range(3)])
-        quats = quat_all
+        rots_ckpt = Rot.from_quat(checkpoint_quat[:, [1, 2, 3, 0]])
+        slerp = Slerp(checkpoint_t, rots_ckpt)
+        t_clamped = np.clip(t, checkpoint_t.min(), checkpoint_t.max())
+        quats = slerp(t_clamped).as_quat()[:, [3, 0, 1, 2]]  # xyzw -> wxyz
 
-        print(f"✓ Hybrid TCN estimate: {len(starts)} window(s), "
-              f"rotation from onboard quaternion directly")
+        print(f"✓ Hybrid TCN estimate: {len(starts)} window(s) chained, "
+              f"rotation = gyro-only baseline + learned correction")
         return traj, quats
 
 estimators = {
@@ -641,6 +741,7 @@ comparison_models = {
     "Double Integration (XIMU)": estimators["ximu"],
     "TCN Estimator": estimators["tcn"],
     "Hybrid TCN Estimator": estimators["hybrid_tcn"],
+    
 }
 
 def get_model_color(name):

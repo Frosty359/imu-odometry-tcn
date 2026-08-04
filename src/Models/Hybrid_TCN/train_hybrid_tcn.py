@@ -99,7 +99,8 @@ from torch.utils.data import DataLoader, Dataset
 from model import PoseTCN, compute_receptive_field, pose_loss
 from windowing import (build_windows, compute_norm_stats, load_sessions, split_sessions,
                         kfold_split_sessions, window_feature_names, naive_integration_baseline_report,
-                        naive_integration_chained_rmse, naive_integration_chained_trajectory, _infer_category)
+                        naive_integration_chained_rmse, naive_integration_chained_trajectory,
+                        zupt_double_integration, zupt_chained_rmse, _infer_category)
 
 
 # --------------------------------------------------------------------------
@@ -339,18 +340,128 @@ def train_single_fold(fold_num, train_sessions, val_sessions, args, device):
     return best_val_loss, rmse, eval_rows
 
 
+def compute_error_metrics(session, window, pred_pos, gt_pos, dpos_pred, dpos_true, checkpoint_rows, out_png=None):
+    """Position error metrics for the model AND, for direct comparison,
+    naive double integration and the ZUPT/XIMU algorithm -- same metrics,
+    same methodology, computed the same way for all three so the numbers
+    are actually comparable:
+      - traj_rmse / traj_mae: whole-trajectory error (chained), RMSE and MAE.
+      - window_rmse / window_mae: per-window error (UNCHAINED -- each
+        window's own isolated prediction quality, using the TRUE rotation
+        at that window's start to define the frame, same convention
+        dpos_true/dpos_pred already use -- not muddied by any chained
+        -rotation drift).
+      - error_over_time / drift_rate_m_per_s: the chained error at every
+        checkpoint, plus a linear-fit slope (m/s) summarizing how fast it
+        grows. If out_png is given, plots all three methods on one chart.
+
+    Args -- pred_pos/gt_pos/dpos_pred/dpos_true/checkpoint_rows all already
+    exist as local variables at the point chain_model_over_session returns
+    its dict (session, window are what it was called with):
+        session, window       -- as passed to chain_model_over_session
+        pred_pos, gt_pos       -- the (N+1, 3) CHAINED arrays already built
+        dpos_pred, dpos_true   -- the (M, 3) UNCHAINED per-window arrays
+                                   already computed
+        checkpoint_rows        -- the list/array of GT row indices at each
+                                   checkpoint, already built
+
+    Requires naive_integration_chained_trajectory and
+    zupt_double_integration to be imported in the calling file -- both
+    already are in train_tcn.py; train_ximu_tcn.py needs
+    naive_integration_chained_trajectory added to its existing
+    `from windowing_ximu import (...)` line (zupt_double_integration is
+    already there in both).
+    """
+    n = len(session)
+    starts = np.arange(0, n - window, window)
+    dt = float(np.median(np.diff(session.t)))
+
+    def _rmse_mae(errs):
+        errs = np.asarray(errs)
+        return float(np.sqrt(np.mean(errs ** 2))), float(np.mean(errs))
+
+    results = {"model": {"traj_errs": np.linalg.norm(pred_pos - gt_pos, axis=1),
+                          "window_errs": np.linalg.norm(dpos_pred - dpos_true, axis=1)}}
+
+    # ---- naive double integration ----
+    naive_traj = naive_integration_chained_trajectory(session, window)
+    if naive_traj is not None:
+        naive_pred_pos, naive_gt_pos, _ = naive_traj
+        vel_session = np.cumsum(session.lin_accel_session * dt, axis=0)
+        pos_session = np.cumsum(vel_session * dt, axis=0)
+        naive_dpos = np.empty((len(starts), 3))
+        for k, s in enumerate(starts):
+            e = s + window - 1
+            q0 = session.gt_rot[s]
+            naive_dpos[k] = q0.inv().apply((pos_session[e] - pos_session[s]) - vel_session[s] * ((e - s) * dt))
+        results["naive"] = {"traj_errs": np.linalg.norm(naive_pred_pos - naive_gt_pos, axis=1),
+                             "window_errs": np.linalg.norm(naive_dpos - dpos_true, axis=1)}
+
+    # ---- ZUPT / XIMU ----
+    zupt_result = zupt_double_integration(session)
+    if zupt_result is not None:
+        zupt_pos, _, _ = zupt_result
+        zupt_dpos = np.empty((len(starts), 3))
+        for k, s in enumerate(starts):
+            e = s + window - 1
+            q0 = session.gt_rot[s]
+            zupt_dpos[k] = q0.inv().apply(zupt_pos[e] - zupt_pos[s])
+        results["ximu"] = {"traj_errs": np.linalg.norm(zupt_pos[checkpoint_rows] - gt_pos, axis=1),
+                            "window_errs": np.linalg.norm(zupt_dpos - dpos_true, axis=1)}
+
+    elapsed_t = np.arange(len(results["model"]["traj_errs"])) * window * dt
+
+    print(f"  {'method':10s} {'traj RMSE':>10s} {'traj MAE':>10s} {'window RMSE':>12s} {'window MAE':>11s} {'drift m/s':>10s}")
+    out = {}
+    for name, d in results.items():
+        tr, tm = _rmse_mae(d["traj_errs"])
+        wr, wm = _rmse_mae(d["window_errs"])
+        slope = float(np.polyfit(elapsed_t, d["traj_errs"], 1)[0]) if len(elapsed_t) >= 2 else 0.0
+        print(f"  {name:10s} {tr:10.4f} {tm:10.4f} {wr:12.4f} {wm:11.4f} {slope:10.4f}")
+        out[name] = {"traj_rmse": tr, "traj_mae": tm, "window_rmse": wr, "window_mae": wm,
+                      "error_over_time": d["traj_errs"], "drift_rate_m_per_s": slope}
+
+    if out_png is not None:
+        fig, ax = plt.subplots(figsize=(8, 4.5))
+        for name, d in results.items():
+            ax.plot(elapsed_t, d["traj_errs"], "o-", label=name, alpha=0.85)
+        ax.set_xlabel("elapsed time (s)"); ax.set_ylabel("position error (m)")
+        ax.set_title("Error propagation over time")
+        ax.legend()
+        fig.tight_layout()
+        fig.savefig(out_png, dpi=130)
+        plt.close(fig)
+        print(f"  wrote {out_png}")
+
+    out["elapsed_t"] = elapsed_t
+    return out
+
 # --------------------------------------------------------------------------
 # trajectory reconstruction + evaluation plot
 # --------------------------------------------------------------------------
 
 def chain_model_over_session(model, session, window, mean, std, dpos_mean, dpos_std,
-                              vel_mean, vel_std, device):
+                              vel_mean, vel_std, device, zupt_correct=False):
     """Roll the model over one session using non-overlapping windows
     (stride=window), chaining predicted deltas from the session's TRUE
     starting pose. Shared by reconstruct_and_plot() (single session, for
     the plot) and evaluate_all_val_sessions() (every val session, for the
     numbers that actually matter). Returns a dict, or None if the session
     is too short for one window.
+
+    zupt_correct=True: reuses zupt_double_integration()'s stationarity
+    detector (same tuned thresholds) and, for any window where the WHOLE
+    window is flagged stationary, overrides the model's dpos prediction
+    with zero instead of trusting it. Motivation: the model has no
+    equivalent of ZUPT's explicit "we're not moving" reset, so even small,
+    unbiased per-window noise accumulates via chaining over a long mostly
+    -still session -- exactly the failure mode behind the model's biggest
+    category loss to the ZUPT algorithm (Still, ~2.2x worse). This is NOT
+    a Kalman filter -- no uncertainty propagation, just a hard override
+    when the classical detector is confident -- but it's the same
+    underlying idea in its simplest form. Velocity/rotation predictions
+    are left as the model's own; only dpos gets overridden, since that's
+    what actually accumulates into trajectory drift.
     """
     X, dpos_true, qrel_true, starts, vel_true, qrel_baseline = build_windows(session, window=window, stride=window)
     if len(X) == 0:
@@ -371,6 +482,15 @@ def chain_model_over_session(model, session, window, mean, std, dpos_mean, dpos_
     vel_pred = (vel_pred_norm * vel_std) + vel_mean
     vel_rmse = float(np.sqrt(np.mean(np.sum((vel_pred - vel_true) ** 2, axis=1))))
 
+    if zupt_correct:
+        zupt_result = zupt_double_integration(session)
+        if zupt_result is not None:
+            _, _, stationary = zupt_result
+            for k, s in enumerate(starts):
+                e = s + window - 1
+                if stationary[s:e + 1].all():
+                    dpos_pred[k] = 0.0
+
     baseline_rot = Rot.from_quat(qrel_baseline[:, [1, 2, 3, 0]])
     error_rot = Rot.from_quat(qrel_error_pred[:, [1, 2, 3, 0]])
     qrel_pred = (baseline_rot * error_rot).as_quat()[:, [3, 0, 1, 2]]
@@ -390,8 +510,10 @@ def chain_model_over_session(model, session, window, mean, std, dpos_mean, dpos_
     rmse = float(np.sqrt(np.mean(np.sum((pred_pos - gt_pos) ** 2, axis=1))))
     final_err = float(np.linalg.norm(pred_pos[-1] - gt_pos[-1]))
 
+    metrics = compute_error_metrics(session, window, pred_pos, gt_pos, dpos_pred, dpos_true, checkpoint_rows)
+
     return {"pred_pos": pred_pos, "gt_pos": gt_pos, "checkpoint_rows": checkpoint_rows,
-            "rmse": rmse, "final_err": final_err, "vel_rmse": vel_rmse}
+        "rmse": rmse, "final_err": final_err, "vel_rmse": vel_rmse, **metrics}
 
 
 def evaluate_all_val_sessions(model, val_sessions, window, mean, std, dpos_mean, dpos_std,
@@ -413,10 +535,14 @@ def evaluate_all_val_sessions(model, val_sessions, window, mean, std, dpos_mean,
                                            vel_mean, vel_std, device)
         if result is None:
             continue
+        result_zc = chain_model_over_session(model, sess, window, mean, std, dpos_mean, dpos_std,
+                                              vel_mean, vel_std, device, zupt_correct=True)
         naive_rmse = naive_integration_chained_rmse(sess, window)
+        zupt_rmse = zupt_chained_rmse(sess, checkpoint_stride=window)  # same checkpoint spacing, fair comparison
         rows.append({
             "path": os.path.basename(sess.path), "category": _infer_category(sess.path),
-            "model_rmse": result["rmse"], "naive_rmse": naive_rmse,
+            "model_rmse": result["rmse"], "model_zc_rmse": result_zc["rmse"] if result_zc else None,
+            "naive_rmse": naive_rmse, "zupt_rmse": zupt_rmse,
         })
 
     if not rows:
@@ -424,19 +550,32 @@ def evaluate_all_val_sessions(model, val_sessions, window, mean, std, dpos_mean,
         return rows
 
     model_rmses = [r["model_rmse"] for r in rows]
+    model_zc_rmses = [r["model_zc_rmse"] for r in rows if r["model_zc_rmse"] is not None]
     naive_rmses = [r["naive_rmse"] for r in rows if r["naive_rmse"] is not None]
+    zupt_rmses = [r["zupt_rmse"] for r in rows if r["zupt_rmse"] is not None]
     log(f"  evaluated {len(rows)} val session(s) (all categories, not just one):")
-    log(f"    model RMSE:  mean={np.mean(model_rmses):.3f} m  std={np.std(model_rmses):.3f} m")
+    log(f"    model RMSE:       mean={np.mean(model_rmses):.3f} m  std={np.std(model_rmses):.3f} m")
+    if model_zc_rmses:
+        log(f"    model+ZUPT-corr:  mean={np.mean(model_zc_rmses):.3f} m  std={np.std(model_zc_rmses):.3f} m "
+            f"({np.mean(model_rmses)/max(np.mean(model_zc_rmses),1e-9):.2f}x vs plain model)")
     if naive_rmses:
-        log(f"    naive RMSE:  mean={np.mean(naive_rmses):.3f} m  std={np.std(naive_rmses):.3f} m "
+        log(f"    naive RMSE:       mean={np.mean(naive_rmses):.3f} m  std={np.std(naive_rmses):.3f} m "
             f"(model is {np.mean(naive_rmses)/max(np.mean(model_rmses),1e-9):.1f}x better on average)")
+    if zupt_rmses:
+        log(f"    ZUPT RMSE:        mean={np.mean(zupt_rmses):.3f} m  std={np.std(zupt_rmses):.3f} m "
+            f"(model is {np.mean(zupt_rmses)/max(np.mean(model_rmses),1e-9):.2f}x vs ZUPT-algo, "
+            f"real tuned constants)")
     cats = sorted(set(r["category"] for r in rows))
     for cat in cats:
         cat_rows = [r for r in rows if r["category"] == cat]
         cm = np.mean([r["model_rmse"] for r in cat_rows])
+        cmz = [r["model_zc_rmse"] for r in cat_rows if r["model_zc_rmse"] is not None]
         cn = [r["naive_rmse"] for r in cat_rows if r["naive_rmse"] is not None]
+        cz = [r["zupt_rmse"] for r in cat_rows if r["zupt_rmse"] is not None]
+        cmz_str = f", model+ZUPT-corr={np.mean(cmz):.3f} m" if cmz else ""
         cn_str = f", naive={np.mean(cn):.3f} m ({np.mean(cn)/max(cm,1e-9):.1f}x worse)" if cn else ""
-        log(f"      {cat:8s} (n={len(cat_rows):2d}): model={cm:.3f} m{cn_str}")
+        cz_str = f", ZUPT={np.mean(cz):.3f} m ({np.mean(cz)/max(cm,1e-9):.2f}x vs model)" if cz else ""
+        log(f"      {cat:8s} (n={len(cat_rows):2d}): model={cm:.3f} m{cmz_str}{cn_str}{cz_str}")
 
     return rows
 
@@ -526,7 +665,7 @@ def main():
     ap.add_argument("--no-mag", action="store_true", help="exclude magnetometer from input features")
     ap.add_argument("--no-quat", action="store_true", help="exclude onboard IMU quaternion from input features")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--out-dir", default="tcn_output")
+    ap.add_argument("--out-dir", default="hybrid_tcn_output")
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -576,19 +715,31 @@ def main():
         # whatever single (always-Cart) session each fold's plot used.
         if all_eval_rows:
             model_all = [r["model_rmse"] for r in all_eval_rows]
+            model_zc_all = [r["model_zc_rmse"] for r in all_eval_rows if r["model_zc_rmse"] is not None]
             naive_all = [r["naive_rmse"] for r in all_eval_rows if r["naive_rmse"] is not None]
+            zupt_all = [r["zupt_rmse"] for r in all_eval_rows if r["zupt_rmse"] is not None]
             print(f"\nFull-dataset chained trajectory RMSE (every session evaluated exactly once, pooled across folds):")
-            print(f"  model:            n={len(model_all):3d}  mean={np.mean(model_all):.3f} m  std={np.std(model_all):.3f} m")
+            print(f"  model:             n={len(model_all):3d}  mean={np.mean(model_all):.3f} m  std={np.std(model_all):.3f} m")
+            if model_zc_all:
+                print(f"  model+ZUPT-corr:   n={len(model_zc_all):3d}  mean={np.mean(model_zc_all):.3f} m  std={np.std(model_zc_all):.3f} m  "
+                      f"({np.mean(model_all)/max(np.mean(model_zc_all),1e-9):.2f}x vs plain model)")
             if naive_all:
                 print(f"  naive integration: n={len(naive_all):3d}  mean={np.mean(naive_all):.3f} m  std={np.std(naive_all):.3f} m  "
                       f"(model is {np.mean(naive_all)/max(np.mean(model_all),1e-9):.1f}x better on average)")
+            if zupt_all:
+                print(f"  ZUPT algorithm:    n={len(zupt_all):3d}  mean={np.mean(zupt_all):.3f} m  std={np.std(zupt_all):.3f} m  "
+                      f"(model is {np.mean(zupt_all)/max(np.mean(model_all),1e-9):.2f}x vs ZUPT-algo, real tuned constants)")
             print(f"  per category:")
             for cat in sorted(set(r["category"] for r in all_eval_rows)):
                 cat_rows = [r for r in all_eval_rows if r["category"] == cat]
                 cm = np.mean([r["model_rmse"] for r in cat_rows])
+                cmz = [r["model_zc_rmse"] for r in cat_rows if r["model_zc_rmse"] is not None]
                 cn = [r["naive_rmse"] for r in cat_rows if r["naive_rmse"] is not None]
-                cn_str = f"  naive={np.mean(cn):7.3f} m  ({np.mean(cn)/max(cm,1e-9):5.1f}x worse)" if cn else ""
-                print(f"    {cat:8s} (n={len(cat_rows):2d}): model={cm:7.3f} m{cn_str}")
+                cz = [r["zupt_rmse"] for r in cat_rows if r["zupt_rmse"] is not None]
+                cmz_str = f"  model+ZUPT-corr={np.mean(cmz):7.3f} m" if cmz else ""
+                cn_str = f"  naive={np.mean(cn):7.3f} m ({np.mean(cn)/max(cm,1e-9):5.1f}x worse)" if cn else ""
+                cz_str = f"  ZUPT={np.mean(cz):7.3f} m ({np.mean(cz)/max(cm,1e-9):5.2f}x vs model)" if cz else ""
+                print(f"    {cat:8s} (n={len(cat_rows):2d}): model={cm:7.3f} m{cmz_str}{cn_str}{cz_str}")
         print("==========================================================")
         
     else:
