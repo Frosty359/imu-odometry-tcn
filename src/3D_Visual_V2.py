@@ -6,6 +6,7 @@ Press 'M' to switch between XIMU and TCN estimators (reprocesses the current buf
 Press 'C' to clear
 Press 'J' to save raw ESP32 data to JSON
 Press 'N' to load a file via dialog and replay
+Press 'Z' to toggle comparison mode (if a synced file is loaded)
 """
 
 import matplotlib
