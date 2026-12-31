@@ -55,7 +55,7 @@ void setup() {
   
   // CRITICAL: No "while(!Serial);" here so it runs seamlessly on a battery pack
   
-  Wire.begin(21, 22);
+  Wire.begin(19, 21);
   pinMode(LED_PIN, OUTPUT);
 
   // Set PWM range for a typical hobby servo
